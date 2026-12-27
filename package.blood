@@ -1,0 +1,8 @@
+Package {
+    name: "sauce"
+    version: "0.1.0"
+    entry: "sauce.main"
+    ffi: Ffi {
+        symbols: ["sauce_*"]
+    }
+}

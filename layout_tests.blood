@@ -1,0 +1,84 @@
+namespace sauce
+
+priv fn example() -> Request {
+    Request {
+        apps: [
+            App { id: "clockwork", allowed: true },
+            App { id: "ink", allowed: true },
+            App { id: "cloud", allowed: false },
+            App { id: "ink", allowed: true },
+            App { id: "sound", allowed: true },
+        ],
+        second: ["ink", "absent"],
+        hidden: [],
+        item: "",
+        destination: "",
+        before: "",
+    }
+}
+
+test "group repeated icons, retain absent apps and respect existing visibility" {
+    let layout = arrange(example())
+    assert layout.menu == ["clockwork", "sound"]
+    assert layout.second == ["ink", "absent"]
+    assert layout.hidden == ["cloud"]
+}
+
+test "an app hidden from both bars wins over stale second row membership" {
+    let request = example()
+    request.hidden = ["ink", "ink"]
+    let layout = arrange(request)
+    assert layout.second == ["absent"]
+    assert layout.hidden == ["ink", "cloud"]
+}
+
+test "move between rows, then reorder in the second row" {
+    let request = example()
+    request.item = "sound"
+    request.destination = "second"
+    let .Some(first) = resolve(request) else { assert false; return }
+    assert first.menu == ["clockwork"]
+    assert first.second == ["ink", "absent", "sound"]
+    request.second = first.second.clone()
+    request.before = "ink"
+    let .Some(next) = resolve(request) else { assert false; return }
+    assert next.second == ["sound", "ink", "absent"]
+}
+
+test "main bar accepts a reorder and an explicitly restored hidden app" {
+    let request = example()
+    request.item = "sound"
+    request.destination = "menu"
+    request.before = "clockwork"
+    let .Some(first) = resolve(request) else { assert false; return }
+    assert first.menu == ["sound", "clockwork"]
+    request.item = "cloud"
+    let .Some(next) = resolve(request) else { assert false; return }
+    assert next.menu == ["cloud", "clockwork", "sound"]
+    assert next.hidden.is_empty()
+}
+
+test "stale items, invalid destinations and cross-row anchors cancel the move" {
+    let request = example()
+    request.item = "unknown"
+    request.destination = "menu"
+    assert resolve(request).is_none()
+    request.item = "sound"
+    request.before = "ink"
+    assert resolve(request).is_none()
+    request.before = ""
+    request.destination = "elsewhere"
+    assert resolve(request).is_none()
+}
+
+test "the second row opens after a dwell and tolerates the gap" {
+    let bar = Pointer { over_bar: true, over_row: false }
+    let row = Pointer { over_bar: false, over_row: true }
+    let outside = Pointer { over_bar: false, over_row: false }
+    assert !hover(false, bar, 150)
+    assert hover(false, bar, 200)
+    assert hover(true, outside, 200)
+    assert hover(true, row, 1000)
+    assert !hover(true, outside, 350)
+    assert !hover(false, row, 1000)
+}

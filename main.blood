@@ -1,0 +1,11 @@
+namespace sauce
+
+// Start the signed bundle so Finder and "blood run" use the same identity,
+// folder bookmarks and menu bar preferences.
+pub fn main() needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let build = std.sys.command("/usr/bin/make")
+    std.sys.arg(mut build, "run")
+    build.stdout = .Inherit
+    build.stderr = .Inherit
+    let _ = std.sys.Process.run(build)?
+}

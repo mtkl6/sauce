@@ -1,0 +1,294 @@
+import AppKit
+import SwiftUI
+
+enum Row: String, CaseIterable {
+    case menu, second, hidden
+    var name: String {
+        switch self {
+        case .menu: return "Menu bar"
+        case .second: return "Second bar"
+        case .hidden: return "Hidden"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .menu: return "menubar.rectangle"
+        case .second: return "rectangle.stack"
+        case .hidden: return "eye.slash"
+        }
+    }
+}
+
+struct Item: Identifiable {
+    let id: String
+    let name: String
+    let icon: NSImage
+    let pids: [pid_t]
+    let canOrder: Bool
+}
+
+enum Grant: String, CaseIterable {
+    case visibility = "group.com.apple.controlcenter"
+    case order = "com.apple.MenuBar"
+    var bookmark: String { "GrantedFolder." + rawValue }
+    var folder: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Group Containers/\(rawValue)/Library/Preferences", isDirectory: true)
+    }
+}
+
+@MainActor
+final class Organizer: ObservableObject {
+    @Published var rows: [Row: [Item]] = [:]
+    @Published var connected = false
+    @Published var ordering = false
+    @Published var accessible = AXIsProcessTrusted()
+    @Published var accessPage = true
+    @Published var notice: String?
+    @Published var choosing = false
+    @Published private(set) var exposed: String?
+    private let prefs: SaucePreferences
+    private let manager: SauceManager
+    private let defaults: UserDefaults
+    private var grants: [Grant: URL] = [:]
+    private var rehide: Task<Void, Never>?
+    private var generation = 0
+
+    init(prefs: SaucePreferences = SaucePreferences(), defaults: UserDefaults = .standard) {
+        self.prefs = prefs
+        self.defaults = defaults
+        self.manager = SauceManager(preferences: prefs, defaults: defaults)
+    }
+
+    func start() {
+        for grant in Grant.allCases {
+            guard let data = defaults.data(forKey: grant.bookmark) else { continue }
+            var stale = false
+            guard let url = try? URL(resolvingBookmarkData: data, options: [.withSecurityScope, .withoutUI],
+                                     relativeTo: nil, bookmarkDataIsStale: &stale) else { continue }
+            _ = connect(grant, url, save: stale)
+        }
+        refresh(resume: true)
+        accessPage = !connected
+    }
+
+    private func connect(_ grant: Grant, _ folder: URL, save: Bool) -> Bool {
+        guard folder.isFileURL, folder.standardizedFileURL.path == grant.folder.standardizedFileURL.path else {
+            notice = "Select the Preferences folder inside \(grant.rawValue)."
+            return false
+        }
+        let scoped = folder.startAccessingSecurityScopedResource()
+        let domain = folder.appendingPathComponent(grant.rawValue, isDirectory: false)
+        let valid: Bool
+        switch grant {
+        case .visibility:
+            prefs.visibilityDomain = domain
+            valid = prefs.switches() != nil
+            if !valid { prefs.visibilityDomain = nil }
+        case .order:
+            prefs.orderDomain = domain
+            valid = prefs.positions() != nil
+            if !valid { prefs.orderDomain = nil }
+        }
+        guard valid else {
+            if scoped { folder.stopAccessingSecurityScopedResource() }
+            notice = "Sauce couldn't read \(grant.rawValue).plist. Check that you chose the suggested folder."
+            return false
+        }
+        grants[grant]?.stopAccessingSecurityScopedResource()
+        grants[grant] = scoped ? folder : nil
+        if save {
+            do {
+                let data = try folder.bookmarkData(options: .withSecurityScope,
+                                                   includingResourceValuesForKeys: nil, relativeTo: nil)
+                defaults.set(data, forKey: grant.bookmark)
+            } catch {
+                notice = "Access works for this session. Choose the folder again after relaunching."
+            }
+        }
+        return true
+    }
+
+    func choose(_ grant: Grant) {
+        guard !choosing else { return }
+        notice = nil
+        choosing = true
+        defer { choosing = false }
+        let panel = NSOpenPanel()
+        panel.title = grant == .visibility ? "Allow Sauce to manage app visibility" : "Allow Sauce to reorder apps"
+        panel.message = "Choose this Preferences folder for \(grant.rawValue). Sauce only uses \(grant.rawValue).plist."
+        panel.prompt = "Allow Access"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = grant.folder
+        guard panel.runModal() == .OK, let url = panel.url, connect(grant, url, save: true) else { return }
+        refresh(resume: grant == .visibility)
+    }
+
+    func requestAccessibility() {
+        let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        accessible = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+        if !accessible, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func refresh(resume: Bool = false) {
+        accessible = AXIsProcessTrusted()
+        let positions = prefs.positions()
+        ordering = positions != nil
+        guard prefs.visibilityDomain != nil, (resume ? manager.resume() : manager.refresh()),
+              let layout = manager.layout, let flags = prefs.switches() else {
+            connected = false
+            accessPage = true
+            rows = [:]
+            if prefs.visibilityDomain != nil { notice = "Couldn't read the visibility settings. Please reconnect the folder." }
+            return
+        }
+        connected = true
+        let workspace = NSWorkspace.shared
+        let related = prefs.relatedBundles()
+        let running = workspace.runningApplications
+        var next: [Row: [Item]] = [:]
+        for row in Row.allCases {
+            for id in layout[row.rawValue] ?? [] where flags[id] != nil {
+                let keys = [id] + (related[id] ?? [])
+                let apps = running.filter { app in
+                    guard let key = app.bundleIdentifier else { return false }
+                    return keys.contains(key) && !app.isTerminated
+                }
+                let url = apps.first?.bundleURL ?? workspace.urlForApplication(withBundleIdentifier: id)
+                // Omit removed apps and their historical positions.
+                guard !apps.isEmpty || url != nil else { continue }
+                let name = apps.first?.localizedName ?? url?.deletingPathExtension().lastPathComponent ?? id
+                let icon = apps.first?.icon ?? url.map { workspace.icon(forFile: $0.path) }
+                    ?? NSImage(systemSymbolName: "app.dashed", accessibilityDescription: name)!
+                let item = Item(id: id, name: name, icon: icon, pids: apps.map(\.processIdentifier),
+                                canOrder: positions?[id] != nil)
+                next[row, default: []].append(item)
+            }
+        }
+        rows = next
+    }
+
+    func move(_ id: String, to row: Row, before: String = "") {
+        notice = nil
+        guard id != before, conceal() else { return }
+        let onMain = rows[.menu]?.contains { $0.id == id } == true
+        if onMain && row == .menu && !ordering {
+            accessPage = true
+            notice = "Choose the menu bar folder to reorder icons, or hold ⌘ and drag in the macOS bar."
+            return
+        }
+        let existing = rows.values.joined().first { $0.id == id }
+        let target = rows[.menu]?.first { $0.id == before }
+        let canPlace = existing?.canOrder == true && target?.canOrder == true
+        let anchor = row == .hidden || (row == .menu && !onMain && !canPlace) ? "" : before
+        if !manager.moveApp(id, to: row.rawValue, before: anchor) {
+            notice = row == .menu
+                ? "No usable position for this move. Hold ⌘ and drag the icon in the macOS menu bar."
+                : "Couldn't save the change. Check folder access and try again."
+        }
+        refresh()
+    }
+
+    // Only the app the user clicked is shown. Without Accessibility its real
+    // status item stays clickable for a short time and then returns here.
+    func openMenu(_ item: Item) {
+        guard conceal() else { return }
+        guard prefs.applySwitches([item.id: NSNumber(value: true)]) else {
+            notice = "Couldn't reveal \(item.name). Check folder access."
+            return
+        }
+        exposed = item.id
+        accessible = AXIsProcessTrusted()
+        let token = generation
+        rehide = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(20))
+            guard !Task.isCancelled, self?.generation == token else { return }
+            _ = self?.conceal()
+        }
+        guard accessible else { return }
+        Task { [weak self] in
+            for wait in [320, 550, 850] {
+                try? await Task.sleep(for: .milliseconds(wait))
+                guard self?.generation == token else { return }
+                let success = await Task.detached(priority: .userInitiated) { [pids = item.pids] in
+                    MenuAction.press(pids)
+                }.value
+                if success { return }
+            }
+        }
+    }
+
+    @discardableResult
+    func conceal() -> Bool {
+        guard let id = exposed else { return true }
+        generation += 1
+        rehide?.cancel()
+        if !prefs.applySwitches([id: NSNumber(value: false)]) {
+            notice = "Couldn't hide the temporarily shown app. Reconnect Control Center."
+            return false
+        }
+        exposed = nil
+        return true
+    }
+
+    func finish() -> Bool {
+        let closed = conceal()
+        return manager.restore() && closed
+    }
+}
+
+private enum MenuAction {
+    private static func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        AXUIElementSetMessagingTimeout(element, 0.25)
+        guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else { return nil }
+        return value
+    }
+
+    static func press(_ pids: [pid_t]) -> Bool {
+        guard !pids.isEmpty else { return false }
+        // Some apps still expose AXExtrasMenuBar on their own process.
+        for pid in pids {
+            let app = AXUIElementCreateApplication(pid)
+            guard let value = attribute(app, kAXExtrasMenuBarAttribute),
+                  CFGetTypeID(value) == AXUIElementGetTypeID() else { continue }
+            let bar = value as! AXUIElement
+            for item in attribute(bar, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
+                if invoke(item) { return true }
+            }
+        }
+        // In macOS 27 the main tree is hosted by MenuBarAgent. Only press a
+        // menu item belonging to one of this app's known processes.
+        guard let agent = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.MenuBarAgent").first
+        else { return false }
+        let root = AXUIElementCreateApplication(agent.processIdentifier)
+        var queue = attribute(root, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.8
+        var index = 0
+        while index < queue.count && index < 600 && ProcessInfo.processInfo.systemUptime < deadline {
+            let node = queue[index]
+            index += 1
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(node, &owner) == .success else { continue }
+            if pids.contains(owner) {
+                if invoke(node) { return true }
+            } else if owner != agent.processIdentifier { continue }
+            if let children = attribute(node, kAXChildrenAttribute) as? [AXUIElement] { queue += children }
+        }
+        return false
+    }
+
+    private static func invoke(_ node: AXUIElement) -> Bool {
+        guard let role = attribute(node, kAXRoleAttribute) as? String,
+              role == kAXMenuBarItemRole || role == kAXButtonRole || role == kAXGroupRole else { return false }
+        AXUIElementSetMessagingTimeout(node, 0.75)
+        let result = AXUIElementPerformAction(node, kAXPressAction as CFString)
+        // A tracking menu can keep the remote thread busy. A retry would close it.
+        return result == .success || result == .cannotComplete
+    }
+}

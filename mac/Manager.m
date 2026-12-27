@@ -113,10 +113,9 @@ static NSDictionary *plan(NSDictionary *input) {
     return YES;
 }
 
-- (BOOL)refresh {
-    NSDictionary *flags = _prefs.switches;
+- (BOOL)refreshWithSwitches:(NSDictionary<NSString *, NSNumber *> *)flags
+                  positions:(nullable NSDictionary<NSString *, NSNumber *> *)positions {
     if (!flags) return NO;
-    NSDictionary *positions = _prefs.positions;
     _layout = plan(@{@"apps":[self inventory:flags positions:positions], @"second":_second,
                      @"hidden":_hidden, @"item":@"", @"destination":@"", @"before":@""});
     if (!_layout) return NO;
@@ -128,10 +127,16 @@ static NSDictionary *plan(NSDictionary *input) {
     return YES;
 }
 
+- (BOOL)refresh {
+    NSDictionary *flags = _prefs.switches;
+    if (!flags) return NO;
+    return [self refreshWithSwitches:flags positions:_prefs.positions];
+}
+
 // Record which icons were actually on before hiding them. A second launch
 // after an unclean exit must not forget the original state.
-- (BOOL)resume {
-    NSDictionary *flags = _prefs.switches;
+- (BOOL)resumeWithSwitches:(NSDictionary<NSString *, NSNumber *> *)flags
+                 positions:(nullable NSDictionary<NSString *, NSNumber *> *)positions {
     if (!flags) return NO;
     NSMutableDictionary *changes = [NSMutableDictionary dictionary];
     NSMutableOrderedSet *restore = [NSMutableOrderedSet orderedSetWithArray:_restore];
@@ -141,10 +146,23 @@ static NSDictionary *plan(NSDictionary *input) {
             [restore addObject:name];
         }
     }
-    if (![_prefs applySwitches:changes]) return NO;
-    _restore = restore.array;
-    [self save];
-    return [self refresh];
+    if (changes.count) {
+        if (![_prefs applySwitches:changes]) return NO;
+        NSMutableDictionary *updated = flags.mutableCopy;
+        [updated addEntriesFromDictionary:changes];
+        flags = updated;
+    }
+    if (![_restore isEqualToArray:restore.array]) {
+        _restore = restore.array;
+        [self save];
+    }
+    return [self refreshWithSwitches:flags positions:positions];
+}
+
+- (BOOL)resume {
+    NSDictionary *flags = _prefs.switches;
+    if (!flags) return NO;
+    return [self resumeWithSwitches:flags positions:_prefs.positions];
 }
 
 - (BOOL)restore {

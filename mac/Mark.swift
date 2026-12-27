@@ -40,7 +40,21 @@ enum Mark {
         drop.fill()
     }
 
+    private struct CacheKey: Hashable {
+        let size: Int
+        let template: Bool
+    }
+    private static let cacheLock = NSLock()
+    private static var imageCache: [CacheKey: NSImage] = [:]
+
     static func image(_ size: CGFloat, template: Bool = false) -> NSImage {
+        let key = CacheKey(size: Int((size * 2).rounded()), template: template)
+        cacheLock.lock()
+        if let cached = imageCache[key] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
         let image = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
             NSGraphicsContext.saveGraphicsState()
             defer { NSGraphicsContext.restoreGraphicsState() }
@@ -49,6 +63,9 @@ enum Mark {
             return true
         }
         image.isTemplate = template
+        cacheLock.lock()
+        imageCache[key] = image
+        cacheLock.unlock()
         return image
     }
 }

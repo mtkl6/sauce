@@ -79,6 +79,16 @@ struct Totals {
 // One reader per sampling session. Only the open popover requests detailed
 // counters, and all deltas use monotonic elapsed time, including on slow ticks.
 actor Measurements {
+    private let hostPort: mach_port_t
+    private let physicalMemory: Double
+    private let pageSize: Double
+    private let timebaseSeconds: Double
+    private var batteryService: io_service_t = 0
+    private var gpuService: io_service_t = 0
+    private var networkBuffer: UnsafeMutableRawPointer?
+    private var networkBufferCapacity = 0
+    private var pidBuffer: [pid_t] = []
+    private var procNameBuffer = [CChar](repeating: 0, count: 256)
     private var lastTicks: [UInt32] = []
     private var lastNetwork: [String: Totals] = [:]
     private var lastDisk: Totals?
@@ -90,12 +100,41 @@ actor Measurements {
     private var lastPowerCheck = -Double.infinity
     private typealias Field = Reading.Field
 
+    init() {
+        self.hostPort = mach_host_self()
+        self.physicalMemory = Double(ProcessInfo.processInfo.physicalMemory)
+        self.pageSize = Double(vm_kernel_page_size)
+        var timebase = mach_timebase_info_data_t()
+        mach_timebase_info(&timebase)
+        self.timebaseSeconds = 1e-9 * Double(timebase.numer) / Double(timebase.denom)
+    }
+
+    deinit {
+        if hostPort != 0 { mach_port_deallocate(mach_task_self_, hostPort) }
+        if batteryService != 0 { IOObjectRelease(batteryService) }
+        if gpuService != 0 { IOObjectRelease(gpuService) }
+        networkBuffer?.deallocate()
+    }
+
+    private func cachedService(_ current: inout io_service_t, matching name: String) -> io_service_t {
+        if current == 0 {
+            current = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(name))
+        }
+        return current
+    }
+
+    private func resetService(_ current: inout io_service_t, matching name: String) -> io_service_t {
+        if current != 0 { IOObjectRelease(current) }
+        current = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(name))
+        return current
+    }
+
     struct Sample {
         var readings: [Metric: Reading] = [:]
         var onBattery = false
     }
 
-    func read(_ metrics: Set<Metric>, detail: Metric?) -> Sample {
+    func read(_ metrics: Set<Metric>, detail: Metric?, knownOnBattery: Bool? = nil) -> Sample {
         let now = ProcessInfo.processInfo.systemUptime
         var result = Sample()
         guard !metrics.isEmpty else { return result }
@@ -106,10 +145,12 @@ actor Measurements {
             rankedAt = -.infinity
             lastDetail = detail
         }
-        let battery = metrics.contains(.battery) || metrics.contains(.power)
-            ? IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery")) : 0
-        defer { if battery != 0 { IOObjectRelease(battery) } }
-        if battery != 0, let connected = number(battery, "ExternalConnected") {
+        let needsBatteryService = metrics.contains(.battery) || metrics.contains(.power)
+        var battery: io_service_t = needsBatteryService ? cachedService(&batteryService, matching: "AppleSmartBattery") : 0
+        if let knownOnBattery {
+            pluggedIn = !knownOnBattery
+            lastPowerCheck = now
+        } else if battery != 0, let connected = number(battery, "ExternalConnected") {
             pluggedIn = connected != 0
             lastPowerCheck = now
         } else if pluggedIn == nil || now - lastPowerCheck > 25 {
@@ -127,8 +168,20 @@ actor Measurements {
             case .memory: result.readings[metric] = memory(full)
             case .disk: result.readings[metric] = disk(now, full)
             case .network: result.readings[metric] = network(now, full)
-            case .battery: result.readings[metric] = charge(battery, full)
-            case .power: result.readings[metric] = power(battery, full)
+            case .battery:
+                if let reading = charge(battery, full) {
+                    result.readings[metric] = reading
+                } else if needsBatteryService {
+                    battery = resetService(&batteryService, matching: "AppleSmartBattery")
+                    result.readings[metric] = charge(battery, full)
+                }
+            case .power:
+                if let reading = power(battery, full) {
+                    result.readings[metric] = reading
+                } else if needsBatteryService {
+                    battery = resetService(&batteryService, matching: "AppleSmartBattery")
+                    result.readings[metric] = power(battery, full)
+                }
             }
         }
         if let detail, [.cpu, .memory, .disk].contains(detail) {
@@ -144,23 +197,30 @@ actor Measurements {
     }
 
     private func cpu(_ full: Bool) -> Reading? {
-        let host = mach_host_self()
-        defer { mach_port_deallocate(mach_task_self_, host) }
         var count: natural_t = 0
         var size: mach_msg_type_number_t = 0
         var pointer: processor_info_array_t?
-        guard host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &count, &pointer, &size) == KERN_SUCCESS,
+        guard host_processor_info(hostPort, PROCESSOR_CPU_LOAD_INFO, &count, &pointer, &size) == KERN_SUCCESS,
               let pointer else { return nil }
         defer { vm_deallocate(mach_task_self_, vm_address_t(bitPattern: pointer), vm_size_t(Int(size) * MemoryLayout<integer_t>.size)) }
-        let ticks = UnsafeBufferPointer(start: pointer, count: Int(size)).map(UInt32.init(bitPattern:))
-        defer { lastTicks = ticks }
-        guard ticks.count == lastTicks.count, ticks.count == Int(count) * Int(CPU_STATE_MAX) else { return nil }
+        let strideCount = Int(CPU_STATE_MAX)
+        let expected = Int(count) * strideCount
+        guard Int(size) == expected else { return nil }
+        if lastTicks.count != expected {
+            lastTicks = [UInt32](repeating: 0, count: expected)
+            for j in 0..<expected { lastTicks[j] = UInt32(bitPattern: pointer[j]) }
+            return nil
+        }
         var user = 0.0, system = 0.0, total = 0.0
         var cores: [Double] = []
-        for i in stride(from: 0, to: ticks.count, by: Int(CPU_STATE_MAX)) {
+        if full { cores.reserveCapacity(Int(count)) }
+        for i in stride(from: 0, to: expected, by: strideCount) {
             func delta(_ state: Int32) -> Double {
                 let j = i + Int(state)
-                return Double(ticks[j] &- lastTicks[j])
+                let cur = UInt32(bitPattern: pointer[j])
+                let diff = Double(cur &- lastTicks[j])
+                lastTicks[j] = cur
+                return diff
             }
             let u = delta(CPU_STATE_USER) + delta(CPU_STATE_NICE)
             let s = delta(CPU_STATE_SYSTEM)
@@ -190,24 +250,22 @@ actor Measurements {
     }
 
     private func memory(_ full: Bool) -> Reading? {
-        let host = mach_host_self()
-        defer { mach_port_deallocate(mach_task_self_, host) }
         var info = vm_statistics64()
         var size = mach_msg_type_number_t(MemoryLayout.size(ofValue: info) / MemoryLayout<integer_t>.size)
         let status = withUnsafeMutablePointer(to: &info) {
             $0.withMemoryRebound(to: integer_t.self, capacity: Int(size)) {
-                host_statistics64(host, HOST_VM_INFO64, $0, &size)
+                host_statistics64(hostPort, HOST_VM_INFO64, $0, &size)
             }
         }
         guard status == KERN_SUCCESS else { return nil }
-        let total = Double(ProcessInfo.processInfo.physicalMemory)
+        let total = physicalMemory
         let used = min(total, max(0, Double(Int(info.active_count) + Int(info.inactive_count) +
             Int(info.wire_count) + Int(info.compressor_page_count) - Int(info.purgeable_count) -
-            Int(info.external_page_count)) * Double(vm_kernel_page_size)))
+            Int(info.external_page_count)) * pageSize))
         var reading = Reading(value: 100 * used / total)
         if full {
-            let wired = Double(info.wire_count) * Double(vm_kernel_page_size)
-            let compressed = Double(info.compressor_page_count) * Double(vm_kernel_page_size)
+            let wired = Double(info.wire_count) * pageSize
+            let compressed = Double(info.compressor_page_count) * pageSize
             reading.portions = [max(0, used - wired - compressed), wired, compressed].map { 100 * $0 / total }
             reading.summary = [Field("Used", Reading.bytes(used)), Field("Physical", Reading.bytes(total))]
             reading.details = [Field("App memory", Reading.bytes(max(0, used - wired - compressed))),
@@ -238,11 +296,14 @@ actor Measurements {
     }
 
     private func gpu(_ full: Bool) -> Reading? {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"))
+        var service = cachedService(&gpuService, matching: "IOAccelerator")
         guard service != 0 else { return nil }
-        defer { IOObjectRelease(service) }
-        guard let data = property(service, "PerformanceStatistics") as? [String: Any],
-              let use = data["Device Utilization %"] as? Double else { return nil }
+        var data = property(service, "PerformanceStatistics") as? [String: Any]
+        if data == nil {
+            service = resetService(&gpuService, matching: "IOAccelerator")
+            data = property(service, "PerformanceStatistics") as? [String: Any]
+        }
+        guard let data, let use = data["Device Utilization %"] as? Double else { return nil }
         var reading = Reading(value: use)
         if full {
             for (key, title) in [("Renderer Utilization %", "Renderer"), ("Tiler Utilization %", "Tiler")] {
@@ -360,25 +421,40 @@ actor Measurements {
         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
         var length = 0
         guard sysctl(&mib, 6, nil, &length, nil, 0) == 0, length > 0 else { return nil }
-        let buffer = UnsafeMutableRawPointer.allocate(byteCount: length, alignment: MemoryLayout<if_msghdr2>.alignment)
-        defer { buffer.deallocate() }
-        guard sysctl(&mib, 6, buffer, &length, nil, 0) == 0 else { return nil }
+        if length > networkBufferCapacity {
+            networkBuffer?.deallocate()
+            let capacity = length + 512
+            networkBuffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: MemoryLayout<if_msghdr2>.alignment)
+            networkBufferCapacity = capacity
+        }
+        guard let buffer = networkBuffer else { return nil }
+        var actual = networkBufferCapacity
+        guard sysctl(&mib, 6, buffer, &actual, nil, 0) == 0 else { return nil }
+        length = actual
         var offset = 0, down = 0.0, up = 0.0, rx = 0.0, tx = 0.0
-        var next: [String: Totals] = [:]
+        var next: [String: Totals] = Dictionary(minimumCapacity: max(4, lastNetwork.count))
         var active: [String] = []
+        let headerSize = MemoryLayout<if_msghdr2>.size
+        let minSize = headerSize + MemoryLayout<sockaddr_dl>.size
         while offset + 4 <= length {
             let start = buffer.advanced(by: offset)
             let size = Int(start.loadUnaligned(as: UInt16.self))
             guard size >= 4, offset + size <= length else { return nil }
             offset += size
-            let headerSize = MemoryLayout<if_msghdr2>.size
-            guard size >= headerSize + MemoryLayout<sockaddr_dl>.size else { continue }
+            guard size >= minSize else { continue }
             let message = start.loadUnaligned(as: if_msghdr2.self)
             guard message.ifm_type == RTM_IFINFO2, message.ifm_flags & IFF_UP != 0 else { continue }
             let link = start.loadUnaligned(fromByteOffset: headerSize, as: sockaddr_dl.self)
-            guard link.sdl_family == AF_LINK, link.sdl_nlen > 0, link.sdl_nlen < IFNAMSIZ else { continue }
-            let id = withUnsafeBytes(of: link.sdl_data) { String(decoding: $0.prefix(Int(link.sdl_nlen)), as: UTF8.self) }
-            guard id.hasPrefix("en") || id.hasPrefix("pdp_ip") else { continue }
+            let nlen = Int(link.sdl_nlen)
+            guard link.sdl_family == AF_LINK, nlen >= 2, nlen < IFNAMSIZ else { continue }
+            let id: String? = withUnsafeBytes(of: link.sdl_data) { raw in
+                let isEn = raw[0] == 0x65 && raw[1] == 0x6E // "en"
+                let isPdp = nlen >= 6 && raw[0] == 0x70 && raw[1] == 0x64 && raw[2] == 0x70
+                    && raw[3] == 0x5F && raw[4] == 0x69 && raw[5] == 0x70 // "pdp_ip"
+                guard isEn || isPdp else { return nil }
+                return String(decoding: raw.prefix(nlen), as: UTF8.self)
+            }
+            guard let id else { continue }
             let counters = Totals(time: now, received: message.ifm_data.ifi_ibytes, sent: message.ifm_data.ifi_obytes)
             next[id] = counters
             if full && counters.received + counters.sent > 0 { active.append(id) }
@@ -400,16 +476,18 @@ actor Measurements {
     private func topProcesses(_ metric: Metric, _ now: Double) -> [Field] {
         let count = proc_listallpids(nil, 0)
         guard count > 0 else { return [] }
-        var ids = [pid_t](repeating: 0, count: Int(count) + 32)
-        let bytes = Int32(ids.count * MemoryLayout<pid_t>.stride)
-        let end = proc_listallpids(&ids, bytes)
+        let needed = Int(count) + 32
+        if pidBuffer.count < needed {
+            pidBuffer = [pid_t](repeating: 0, count: needed)
+        }
+        let bytes = Int32(pidBuffer.count * MemoryLayout<pid_t>.stride)
+        let end = proc_listallpids(&pidBuffer, bytes)
         guard end > 0 else { return [] }
-        var timebase = mach_timebase_info_data_t()
-        mach_timebase_info(&timebase)
-        let seconds = 1e-9 * Double(timebase.numer) / Double(timebase.denom)
-        var next: [pid_t: (start: UInt64, counters: Totals)] = [:]
+        let seconds = timebaseSeconds
+        var next: [pid_t: (start: UInt64, counters: Totals)] = metric == .memory ? [:] : Dictionary(minimumCapacity: Int(end))
         var top: [(pid_t, Double)] = []
-        for pid in ids.prefix(Int(end)) where pid > 0 {
+        top.reserveCapacity(6)
+        for pid in pidBuffer.prefix(Int(end)) where pid > 0 {
             var info = rusage_info_v4()
             let success = withUnsafeMutablePointer(to: &info) {
                 $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
@@ -432,11 +510,11 @@ actor Measurements {
         }
         lastProcesses = next
         return top.compactMap { pid, value in
-            var name = [CChar](repeating: 0, count: 256)
-            guard proc_name(pid, &name, UInt32(name.count)) > 0 else { return nil }
+            procNameBuffer[0] = 0
+            guard proc_name(pid, &procNameBuffer, UInt32(procNameBuffer.count)) > 0 else { return nil }
             let text = metric == .cpu ? String(format: "%.1f%%", value)
                 : (metric == .disk ? Reading.rate(value) : Reading.bytes(value))
-            return Field(String(cString: name), text)
+            return Field(String(cString: procNameBuffer), text)
         }
     }
 }

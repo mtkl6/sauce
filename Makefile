@@ -25,7 +25,7 @@ $(BUILD):
 	mkdir -p $@
 
 $(BUILD)/sauce.a: package.blood $(wildcard *.blood) | $(BUILD)
-	$(BLOOD) build sauce --emit staticlib --emit-header $(BUILD)/sauce.h -o $@
+	$(BLOOD) build sauce --release --opt 3 --emit staticlib --emit-header $(BUILD)/sauce.h -o $@
 
 $(BUILD)/%.o: mac/%.m mac/Preferences.h mac/Manager.h $(BUILD)/sauce.a
 	xcrun clang $(FLAGS) -O2 -c $< -o $@

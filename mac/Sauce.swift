@@ -32,7 +32,7 @@ final class ShelfHost<Content: View>: NSHostingView<Content> {
 struct MenuHint: View {
     let item: Item
     let needsAccess: Bool
-    let allow: () -> Void
+    let manage: () -> Void
     let close: () -> Void
 
     var body: some View {
@@ -40,11 +40,11 @@ struct MenuHint: View {
             Image(nsImage: item.icon).resizable().frame(width: 30, height: 30)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Click \(item.name) in the menu bar above").fontWeight(.semibold).lineLimit(1)
-                Text(needsAccess ? "Allow Accessibility for one-click menus." : "This app didn’t open its menu directly.")
+                Text(needsAccess ? "macOS denied access to this copy of Sauce." : "This app didn’t open its menu directly.")
                     .foregroundStyle(.secondary).font(.caption)
             }
             Spacer(minLength: 0)
-            if needsAccess { Button("Allow…", action: allow) }
+            if needsAccess { Button("Manage…", action: manage) }
             Button(action: close) { Image(systemName: "xmark.circle.fill") }
                 .buttonStyle(.plain).accessibilityLabel("Hide icon")
         }
@@ -53,13 +53,52 @@ struct MenuHint: View {
     }
 }
 
+private struct ShelfMetricValue: View {
+    let metric: Metric
+    @ObservedObject var stats: Stats
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Text(metric.label).font(.system(size: 9, weight: .medium))
+            Text(stats.shelfValues[metric] ?? "–")
+                .font(.system(size: 12, weight: .semibold)).monospacedDigit()
+        }
+        .frame(width: 52, height: 34)
+    }
+}
+
+private struct ShelfTile: View {
+    let item: Item
+    let stats: Stats
+    let open: (Item?) -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button { open(item) } label: {
+            Group {
+                if let metric = item.metric {
+                    ShelfMetricValue(metric: metric, stats: stats)
+                } else {
+                    Image(nsImage: item.icon).resizable().frame(width: 24, height: 24)
+                        .frame(width: 34, height: 34)
+                }
+            }
+            .background(.primary.opacity(hovered ? 0.12 : 0), in: Capsule())
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(item.name)
+        .onHover { hovered = $0 }
+        .help(item.name)
+    }
+}
+
 struct Shelf: View {
     let items: [Item]
-    @ObservedObject var stats: Stats
+    let stats: Stats
     let width: CGFloat
     let ready: Bool
     let open: (Item?) -> Void
-    @State private var hovered: String?
 
     var body: some View {
         HStack(spacing: 4) {
@@ -72,27 +111,7 @@ struct Shelf: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 2) {
                         ForEach(items) { item in
-                            Button { open(item) } label: {
-                                Group {
-                                    if let metric = item.metric {
-                                        VStack(spacing: 0) {
-                                            Text(metric.label).font(.system(size: 9, weight: .medium))
-                                            Text(stats.shelfValues[metric] ?? "–")
-                                                .font(.system(size: 12, weight: .semibold)).monospacedDigit()
-                                        }
-                                        .frame(width: 52, height: 34)
-                                    } else {
-                                        Image(nsImage: item.icon).resizable().frame(width: 24, height: 24)
-                                            .frame(width: 34, height: 34)
-                                    }
-                                }
-                                .background(.primary.opacity(hovered == item.id ? 0.12 : 0), in: Capsule())
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(item.name)
-                            .onHover { inside in hovered = inside ? item.id : nil }
-                            .help(item.name)
+                            ShelfTile(item: item, stats: stats, open: open)
                         }
                     }
                 }
@@ -139,6 +158,12 @@ struct HoverTiming {
 #endif
 @MainActor
 final class Sauce: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private struct ScreenGeometry {
+        let screen: NSScreen
+        let frame: NSRect
+        let barBottom: CGFloat
+    }
+
     private let stats = Stats()
     private lazy var model = Organizer(stats: stats)
     private var status: NSStatusItem!
@@ -151,6 +176,8 @@ final class Sauce: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var lastMotion = 0.0
     private var timer = HoverTiming()
     private var hoveringScreen: NSScreen?
+    private var cachedScreens: [ScreenGeometry] = []
+    private var pauseReasons = Set<String>()
     private var suppressed = false
     private var menuOpen = false
     private var showingHint = false
@@ -191,7 +218,7 @@ final class Sauce: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 596, height: 514),
                             styleMask: [.titled, .closable, .miniaturizable, .utilityWindow],
-                            backing: .buffered, defer: false)
+                            backing: .buffered, defer: true)
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         window = panel
@@ -203,7 +230,7 @@ final class Sauce: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.center()
 
         shelf = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
-                        backing: .buffered, defer: false)
+                        backing: .buffered, defer: true)
         shelf.title = "Sauce Second Bar"
         shelf.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         shelf.isFloatingPanel = true
@@ -221,11 +248,27 @@ final class Sauce: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             center.addObserver(self, selector: #selector(inventoryChanged), name: name, object: nil)
         }
-        center.addObserver(self, selector: #selector(sleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
-        center.addObserver(self, selector: #selector(wake), name: NSWorkspace.screensDidWakeNotification, object: nil)
-        stats.willOpen = { [weak self] in self?.dismissShelf() }
+        center.addObserver(self, selector: #selector(screensDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        center.addObserver(self, selector: #selector(screensDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        center.addObserver(self, selector: #selector(systemWillSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        center.addObserver(self, selector: #selector(systemDidWake), name: NSWorkspace.didWakeNotification, object: nil)
+        center.addObserver(self, selector: #selector(sessionDidResign), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(sessionDidBecomeActive), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
+                                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        refreshScreenCache()
+        stats.willOpen = { [weak self] in
+            guard let self else { return }
+            self.dismissShelf()
+            self.stopHoverTracking()
+        }
+        stats.didClose = { [weak self] in
+            guard let self, self.pauseReasons.isEmpty else { return }
+            self.lastPoint = nil
+            self.waitForMotion()
+        }
         stats.configure = { [weak self] in self?.showStats() }
-        startTracking(every: 0.10)
+        waitForMotion()
         if model.needsSetup {
             DispatchQueue.main.async { [weak self] in self?.showSetup() }
         } else if !model.connected && UserDefaults.standard.data(forKey: Grant.visibility.bookmark) != nil {
@@ -233,44 +276,81 @@ final class Sauce: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc private func sleep() {
+    @objc private func screensChanged() {
+        refreshScreenCache()
+    }
+
+    private func refreshScreenCache() {
+        let thickness = NSStatusBar.system.thickness
+        cachedScreens = NSScreen.screens.map { screen in
+            let distance = max(screen.safeAreaInsets.top, thickness)
+            return ScreenGeometry(screen: screen, frame: screen.frame, barBottom: screen.frame.maxY - distance)
+        }
+    }
+
+    @objc private func screensDidSleep() { setPaused(true, reason: "screen") }
+    @objc private func screensDidWake() { setPaused(false, reason: "screen") }
+    @objc private func systemWillSleep() { setPaused(true, reason: "system") }
+    @objc private func systemDidWake() { setPaused(false, reason: "system") }
+    @objc private func sessionDidResign() { setPaused(true, reason: "session") }
+    @objc private func sessionDidBecomeActive() { setPaused(false, reason: "session") }
+
+    private func setPaused(_ paused: Bool, reason: String) {
+        let wasPaused = !pauseReasons.isEmpty
+        if paused { pauseReasons.insert(reason) } else { pauseReasons.remove(reason) }
+        let isPaused = !pauseReasons.isEmpty
+        guard wasPaused != isPaused else { return }
+        if isPaused {
+            stopHoverTracking()
+            dismissShelf()
+            stats.pause(true)
+        } else {
+            refreshScreenCache()
+            stats.pause(false)
+            lastPoint = nil
+            if !stats.isOpen { waitForMotion() }
+        }
+    }
+
+    private func stopHoverTracking() {
         stopWaitingForMotion()
         poll?.invalidate()
         poll = nil
-        dismissShelf()
-        stats.pause(true)
     }
 
-    @objc private func wake() {
-        stats.pause(false)
-        lastPoint = nil
-        startTracking(every: 0.10)
-    }
-
-    private func startTracking(every interval: TimeInterval) {
+    private func startTracking(every interval: TimeInterval, toleranceRatio: Double = 0.15) {
         guard poll?.timeInterval != interval else { return }
         poll?.invalidate()
         let next = Timer(fireAt: Date(timeIntervalSinceNow: interval), interval: interval,
                          target: self, selector: #selector(track), userInfo: nil, repeats: true)
-        next.tolerance = interval * 0.15
+        next.tolerance = interval * toleranceRatio
         RunLoop.main.add(next, forMode: .common)
         poll = next
     }
 
-    // While idle, wake on the first mouse movement. Remove both monitors
-    // during motion so fast mice can't drive the hover loop at device speed.
+    // While idle, wake on the first pointer event with zero polling timers.
+    // Remove both monitors during motion so fast mice can't drive the hover loop at device speed.
     private func waitForMotion() {
-        guard globalMotion == nil else { return }
-        globalMotion = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
+        guard pauseReasons.isEmpty, !stats.isOpen else { return }
+        if globalMotion != nil {
+            poll?.invalidate()
+            poll = nil
+            return
+        }
+        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .leftMouseUp]
+        globalMotion = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
             self?.motionBegan()
         }
-        guard globalMotion != nil else { startTracking(every: 0.35); return }
-        localMotion = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+        guard globalMotion != nil else {
+            startTracking(every: 0.5, toleranceRatio: 0.30)
+            return
+        }
+        localMotion = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
             self?.motionBegan()
             return event
         }
-        // A low-frequency fallback covers events swallowed by menu tracking.
-        startTracking(every: 2)
+        poll?.invalidate()
+        poll = nil
     }
 
     private func stopWaitingForMotion() {
@@ -284,7 +364,6 @@ final class Sauce: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard globalMotion != nil else { return }
         stopWaitingForMotion()
         lastPoint = nil
-        startTracking(every: 0.10)
         track()
     }
 
@@ -294,7 +373,7 @@ final class Sauce: NSObject, NSApplicationDelegate, NSWindowDelegate {
         refreshTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1.5))
             guard let self, !Task.isCancelled, !model.choosing, model.exposed == nil else { return }
-            dismissShelf()
+            if shelf.isVisible { dismissShelf() }
             model.refresh()
         }
     }
@@ -305,8 +384,10 @@ final class Sauce: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        guard window?.isVisible == true, !model.choosing else { return }
-        model.accessible = AXIsProcessTrusted()
+        guard window != nil, !model.choosing else { return }
+        let allowed = AXIsProcessTrusted()
+        if showingHint && allowed && !model.accessible { dismissShelf() }
+        model.accessible = allowed
     }
 
     @objc private func statusClicked() {
@@ -331,6 +412,7 @@ final class Sauce: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         if model.setup != nil { model.finishSetup() }
+        if !model.choosing { window.contentView = nil }
     }
 
     @objc private func checkUpdates() {
@@ -390,9 +472,8 @@ final class Sauce: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard model.exposed == item.id else { return }
         showingHint = true
         let hint = MenuHint(item: item, needsAccess: !model.accessible) { [weak self] in
-            self?.dismissShelf()
-            self?.model.conceal()
-            self?.model.requestAccessibility()
+            self?.showOrganizer()
+            self?.model.accessPage = true
         } close: { [weak self] in
             self?.dismissShelf()
             self?.model.conceal()
@@ -401,6 +482,7 @@ final class Sauce: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let x = min(max(screen.frame.minX + 8, shelf.frame.midX - 224), screen.frame.maxX - 456)
         shelf.setFrame(NSRect(x: x, y: bottom - 65, width: 448, height: 60), display: true)
         shelf.orderFrontRegardless()
+        startTracking(every: 0.25, toleranceRatio: 0.25)
     }
 
     private func dismissShelf() {
@@ -415,10 +497,11 @@ final class Sauce: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if showingHint {
             if model.exposed == nil || (NSEvent.pressedMouseButtons != 0 && !shelf.frame.contains(NSEvent.mouseLocation)) {
                 dismissShelf()
+                waitForMotion()
             }
             return
         }
-        if stats.isOpen { startTracking(every: 0.35); return }
+        if stats.isOpen { stopHoverTracking(); return }
         let point = NSEvent.mouseLocation
         let visible = shelf.isVisible
         let now = ProcessInfo.processInfo.systemUptime
@@ -426,20 +509,26 @@ final class Sauce: NSObject, NSApplicationDelegate, NSWindowDelegate {
             stopWaitingForMotion()
             lastPoint = point
             lastMotion = now
-        } else if !visible && now - lastMotion > 0.8 {
-            // A stationary pointer has already completed its dwell. Avoid
-            // walking the display list and checking buttons while idle.
+        } else if !visible && now - lastMotion > 0.6 {
+            // A stationary pointer has already completed its dwell. Sleep until
+            // the next pointer event instead of polling while idle.
             waitForMotion()
             return
         }
-        guard let screen = NSScreen.screens.first(where: { HoverTiming.contains(point, in: $0.frame) }) else {
+        if cachedScreens.isEmpty { refreshScreenCache() }
+        guard let geometry = cachedScreens.first(where: { HoverTiming.contains(point, in: $0.frame) }) else {
             if visible { dismissShelf() }
+            startTracking(every: 0.20, toleranceRatio: 0.25)
             return
         }
-        let distance = max(screen.safeAreaInsets.top, NSStatusBar.system.thickness)
-        let bottom = screen.frame.maxY - distance
+        let screen = geometry.screen
+        let bottom = geometry.barBottom
         let overBar = point.y >= bottom
-        startTracking(every: visible || point.y >= bottom - 80 ? 0.07 : 0.14)
+        if visible || point.y >= bottom - 80 {
+            startTracking(every: 0.06, toleranceRatio: 0.15)
+        } else {
+            startTracking(every: 0.20, toleranceRatio: 0.25)
+        }
         if !overBar { suppressed = false }
         if hoveringScreen != screen {
             if visible { dismissShelf() }
@@ -464,7 +553,7 @@ final class Sauce: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !shelf.isVisible {
             let items = (model.rows[.second] ?? []).filter(\.available)
             let required = items.reduce(52) { $0 + ($1.metric == nil ? 36 : 54) }
-            let width = items.isEmpty ? 146 : min(screen.frame.width - 24, CGFloat(required))
+            let width = items.isEmpty ? 146 : min(geometry.frame.width - 24, CGFloat(required))
             stats.showShelf(true)
             let row = Shelf(items: items, stats: stats, width: width, ready: model.connected) { [weak self] item in
                 guard let self else { return }
@@ -480,13 +569,17 @@ final class Sauce: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     if model.exposed == nil { showOrganizer() }
                 } else { showOrganizer() }
             }
-            shelf.contentView = ShelfHost(rootView: row)
-            let x = min(max(screen.frame.minX + 8, point.x - width / 2), screen.frame.maxX - width - 8)
+            if let host = shelf.contentView as? ShelfHost<Shelf> {
+                host.rootView = row
+            } else {
+                shelf.contentView = ShelfHost(rootView: row)
+            }
+            let x = min(max(geometry.frame.minX + 8, point.x - width / 2), geometry.frame.maxX - width - 8)
             shelf.setFrame(NSRect(x: x.rounded(), y: bottom - 49, width: width, height: 44), display: true)
             shelf.orderFrontRegardless()
         } else if overBar && (point.x < shelf.frame.minX - 30 || point.x > shelf.frame.maxX + 30) {
             let width = shelf.frame.width
-            let x = min(max(screen.frame.minX + 8, point.x - width / 2), screen.frame.maxX - width - 8)
+            let x = min(max(geometry.frame.minX + 8, point.x - width / 2), geometry.frame.maxX - width - 8)
             shelf.setFrameOrigin(NSPoint(x: x.rounded(), y: bottom - 49))
         }
     }

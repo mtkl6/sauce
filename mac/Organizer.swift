@@ -71,7 +71,13 @@ final class Organizer: ObservableObject {
     private let manager: SauceManager
     private let stats: Stats?
     private let defaults: UserDefaults
+    private struct CachedApp {
+        let url: URL?
+        let name: String
+        let icon: NSImage
+    }
     private var grants: [Grant: URL] = [:]
+    private var appCache: [String: CachedApp] = [:]
     private var rehide: Task<Void, Never>?
     private var generation = 0
 
@@ -167,9 +173,8 @@ final class Organizer: ObservableObject {
         }
     }
 
-    private func registerMeters() {
+    private func registerMeters(statPositions slots: [String: NSNumber]) {
         guard let stats else { return }
-        let slots = prefs.statPositions()
         let assigned = defaults.dictionary(forKey: "SauceLayout")
         let away = Set((assigned?["second"] as? [String] ?? []) + (assigned?["hidden"] as? [String] ?? []))
         let grouped = stats.grouped && stats.enabled.filter { !away.contains($0.tileID) }.count > 1
@@ -183,13 +188,60 @@ final class Organizer: ObservableObject {
         manager.meters = meters
     }
 
+    private func resolveApp(_ id: String, running apps: [NSRunningApplication],
+                            workspace: NSWorkspace, fs: FileManager) -> CachedApp? {
+        if let app = apps.first {
+            let url = app.bundleURL
+            let name = app.localizedName ?? url?.deletingPathExtension().lastPathComponent ?? id
+            if let cached = appCache[id], cached.url == url && cached.name == name {
+                return cached
+            }
+            let icon = app.icon ?? url.map { workspace.icon(forFile: $0.path) }
+                ?? NSImage(systemSymbolName: "app.dashed", accessibilityDescription: name)!
+            let entry = CachedApp(url: url, name: name, icon: icon)
+            appCache[id] = entry
+            return entry
+        }
+        if let cached = appCache[id], let url = cached.url, fs.fileExists(atPath: url.path) {
+            return cached
+        }
+        guard let url = workspace.urlForApplication(withBundleIdentifier: id) else {
+            appCache.removeValue(forKey: id)
+            return nil
+        }
+        let name = url.deletingPathExtension().lastPathComponent
+        let icon = workspace.icon(forFile: url.path)
+        let entry = CachedApp(url: url, name: name, icon: icon)
+        appCache[id] = entry
+        return entry
+    }
+
+    private static func sameRows(_ lhs: [Row: [Item]], _ rhs: [Row: [Item]]) -> Bool {
+        for row in Row.allCases {
+            let a = lhs[row] ?? []
+            let b = rhs[row] ?? []
+            guard a.count == b.count else { return false }
+            for i in a.indices {
+                if a[i].id != b[i].id || a[i].name != b[i].name || a[i].pids != b[i].pids {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
     func refresh(resume: Bool = false, updateStats: Bool = false) {
-        accessible = AXIsProcessTrusted()
+        let isAccessible = AXIsProcessTrusted()
+        if accessible != isAccessible { accessible = isAccessible }
         let workspace = NSWorkspace.shared
+        let fs = FileManager.default
+        let visibility = prefs.visibilitySnapshot()
+        let orderTable = prefs.orderTable()
+        let flags = visibility?.switches
+        let related = visibility?.relatedBundles ?? [:]
         let running = Dictionary(grouping: workspace.runningApplications.filter { !$0.isTerminated },
                                  by: { $0.bundleIdentifier ?? "" })
-        let related = prefs.relatedBundles()
-        let tracked = Set(prefs.switches()?.keys.map { $0 } ?? [])
+        let tracked = Set(flags?.keys.map { $0 } ?? [])
         // MenuBarAgent may key a status item by its helper or executable,
         // while Control Center stores the parent bundle ID. Never guess
         // when two apps share a name or it is itself a tracked bundle.
@@ -205,18 +257,22 @@ final class Organizer: ObservableObject {
             }
         }
         prefs.owners = candidates.compactMapValues { $0.count == 1 ? $0.first : nil }
-        ordering = prefs.positions() != nil
-        registerMeters()
-        guard prefs.visibilityDomain != nil, (resume ? manager.resume() : manager.refresh()),
-              let layout = manager.layout, let flags = prefs.switches() else {
+        let positions = prefs.positions(fromOrderTable: orderTable)
+        let isOrdering = positions != nil
+        if ordering != isOrdering { ordering = isOrdering }
+        registerMeters(statPositions: prefs.statPositions(fromOrderTable: orderTable))
+        guard prefs.visibilityDomain != nil, let flags,
+              (resume ? manager.resume(withSwitches: flags, positions: positions)
+                      : manager.refresh(withSwitches: flags, positions: positions)),
+              let layout = manager.layout else {
             stats?.place(second: [], hidden: [], force: updateStats)
             connected = false
             accessPage = true
-            rows = [:]
+            if !rows.isEmpty { rows = [:] }
             if prefs.visibilityDomain != nil { notice = "Couldn't read the visibility settings. Please reconnect the folder." }
             return
         }
-        connected = true
+        if !connected { connected = true }
         var next: [Row: [Item]] = [:]
         for row in Row.allCases {
             for id in layout[row.rawValue] ?? [] {
@@ -226,17 +282,15 @@ final class Organizer: ObservableObject {
                 }
                 guard flags[id] != nil else { continue }
                 let apps = processes[id] ?? []
-                let url = apps.first?.bundleURL ?? workspace.urlForApplication(withBundleIdentifier: id)
-                // Omit removed apps and their historical positions.
-                guard !apps.isEmpty || url != nil else { continue }
-                let name = apps.first?.localizedName ?? url?.deletingPathExtension().lastPathComponent ?? id
-                let icon = apps.first?.icon ?? url.map { workspace.icon(forFile: $0.path) }
-                    ?? NSImage(systemSymbolName: "app.dashed", accessibilityDescription: name)!
-                let item = Item(id: id, name: name, icon: icon, pids: apps.map(\.processIdentifier))
+                guard let resolved = resolveApp(id, running: apps, workspace: workspace, fs: fs) else { continue }
+                let item = Item(id: id, name: resolved.name, icon: resolved.icon, pids: apps.map(\.processIdentifier))
                 next[row, default: []].append(item)
             }
         }
-        rows = next
+        if appCache.count > flags.count {
+            appCache = appCache.filter { flags[$0.key] != nil }
+        }
+        if !Self.sameRows(rows, next) { rows = next }
         stats?.place(second: Set((next[.second] ?? []).compactMap(\.metric)),
                      hidden: Set((next[.hidden] ?? []).compactMap(\.metric)), force: updateStats)
     }
@@ -285,7 +339,7 @@ final class Organizer: ObservableObject {
         }
         guard accessible else { fallback(); return }
         Task { [weak self] in
-            for wait in [320, 550, 850] {
+            for wait in [120, 180, 300, 450, 650] {
                 try? await Task.sleep(for: .milliseconds(wait))
                 guard self?.generation == token else { return }
                 let success = await Task.detached(priority: .userInitiated) { [pids = item.pids] in
@@ -345,6 +399,7 @@ private enum MenuAction {
         if let extras = attribute(root, kAXExtrasMenuBarAttribute), CFGetTypeID(extras) == AXUIElementGetTypeID() {
             queue.insert(extras as! AXUIElement, at: 0)
         }
+        let pidSet = Set(pids)
         let deadline = ProcessInfo.processInfo.systemUptime + 0.8
         var index = 0
         while index < queue.count && index < 600 && ProcessInfo.processInfo.systemUptime < deadline {
@@ -352,7 +407,7 @@ private enum MenuAction {
             index += 1
             var owner: pid_t = 0
             guard AXUIElementGetPid(node, &owner) == .success else { continue }
-            if pids.contains(owner) {
+            if pidSet.contains(owner) {
                 if invoke(node) { return true }
             } else if owner != agent.processIdentifier { continue }
             if let children = attribute(node, kAXChildrenAttribute) as? [AXUIElement] { queue += children }

@@ -69,6 +69,10 @@ test "stale items, invalid destinations and cross-row anchors cancel the move" {
     request.before = ""
     request.destination = "elsewhere"
     assert resolve(request).is_none()
+    request.item = "sound"
+    request.destination = "menu"
+    request.before = "sound"
+    assert resolve(request).is_none()
 }
 
 test "the second row opens after a dwell and tolerates the gap" {

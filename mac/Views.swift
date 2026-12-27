@@ -1,22 +1,39 @@
 import SwiftUI
 
-private let sauceColor = Color(red: 0.9, green: 0.23, blue: 0.115)
+let sauceColor = Color(red: 0.9, green: 0.23, blue: 0.115)
 private let pitch: CGFloat = 74
 
 struct OrganizerView: View {
     @ObservedObject var model: Organizer
+    let stats: Stats
 
     var body: some View {
+        if let step = model.setup {
+            SetupView(model: model, stats: stats, step: step)
+        } else {
+            organizer
+        }
+    }
+
+    private var organizer: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Image(nsImage: Mark.image(48))
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Sauce").font(.system(size: 23, weight: .bold, design: .rounded))
-                    Text(model.accessPage ? "Menu bar access" : "Drag icons between rows or along a row to reorder.")
+                    Text(model.statsPage ? "Drag grouped stats to reorder. Click for details." :
+                         model.accessPage ? "Settings" : "Drag apps and stats between rows or along a row.")
                         .font(.system(size: 13)).foregroundStyle(.secondary)
                 }
                 Spacer()
-                if model.connected {
+                Button {
+                    model.notice = nil
+                    model.statsPage.toggle()
+                } label: {
+                    Label(model.statsPage ? "Back" : "Stats",
+                          systemImage: model.statsPage ? "chevron.left" : "chart.xyaxis.line")
+                }
+                if model.connected && !model.statsPage {
                     Button {
                         model.notice = nil
                         model.refresh()
@@ -26,12 +43,14 @@ struct OrganizerView: View {
                             .font(.system(size: 15)).frame(width: 23, height: 23)
                     }
                     .buttonStyle(.borderless)
-                    .help(model.accessPage ? "Back to organizer" : "Manage access")
-                    .accessibilityLabel(model.accessPage ? "Back to organizer" : "Manage access")
+                    .help(model.accessPage ? "Back to organizer" : "Settings")
+                    .accessibilityLabel(model.accessPage ? "Back to organizer" : "Settings")
                 }
             }
             .padding(.horizontal, 24).padding(.bottom, 18)
-            if model.accessPage {
+            if model.statsPage {
+                StatsPreferences(stats: stats).padding(.horizontal, 24)
+            } else if model.accessPage {
                 AccessView(model: model)
             } else {
                 Arrangement(model: model).padding(.horizontal, 24)
@@ -39,7 +58,8 @@ struct OrganizerView: View {
             Spacer(minLength: 10)
             if let message = model.notice {
                 HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Image(systemName: model.waitingForIcon ? "clock" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(model.waitingForIcon ? Color.secondary : .orange)
                     Text(message).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button { model.notice = nil } label: { Image(systemName: "xmark.circle.fill") }
@@ -48,9 +68,10 @@ struct OrganizerView: View {
             }
             Divider()
             HStack(spacing: 12) {
-                if model.accessPage {
+                if model.accessPage && !model.statsPage {
                     Button("Quit Sauce") { NSApp.terminate(nil) }.buttonStyle(.borderless)
                     Spacer()
+                    Button("Check for Updates…") { Updates.check() }.buttonStyle(.borderless)
                     Button("Open organizer") {
                         model.notice = nil
                         model.refresh()
@@ -59,15 +80,16 @@ struct OrganizerView: View {
                     .buttonStyle(.borderedProminent).tint(sauceColor)
                     .keyboardShortcut(.defaultAction).disabled(!model.connected)
                 } else {
-                    Button {
-                        model.notice = nil
-                        model.refresh()
-                    } label: { Image(systemName: "arrow.clockwise") }
-                        .buttonStyle(.borderless).help("Refresh apps").accessibilityLabel("Refresh apps")
-                        .keyboardShortcut("r")
-                    Text("You can also hold ⌘ and drag icons in the macOS menu bar.")
-                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    LoginOption()
                     Spacer()
+                    if !model.statsPage {
+                        Button {
+                            model.notice = nil
+                            model.refresh()
+                        } label: { Image(systemName: "arrow.clockwise") }
+                            .buttonStyle(.borderless).help("Refresh apps").accessibilityLabel("Refresh apps")
+                            .keyboardShortcut("r")
+                    }
                     Button("Quit Sauce") { NSApp.terminate(nil) }.buttonStyle(.borderless)
                 }
             }
@@ -79,12 +101,24 @@ struct OrganizerView: View {
     }
 }
 
-private struct AccessView: View {
+struct AccessView: View {
     @ObservedObject var model: Organizer
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
-            Text("Choose where apps appear").font(.system(size: 18, weight: .semibold))
+            HStack {
+                Text("Choose where apps appear").font(.system(size: 18, weight: .semibold))
+                Spacer()
+                if model.setup == nil {
+                    Button {
+                        model.notice = nil
+                        model.setup = .welcome
+                    } label: {
+                        Label("Replay Onboarding", systemImage: "arrow.counterclockwise")
+                    }
+                    .disabled(model.choosing)
+                }
+            }
             Text("Keep apps in the menu bar, put them in a second row that appears on hover, or hide them from both. Start by allowing access to Control Center.")
                 .lineSpacing(2).fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(.secondary)
@@ -159,6 +193,7 @@ struct Arrangement: View {
     @State private var held: HeldIcon?
     @State private var frames: [Row: CGRect] = [:]
     @State private var origins: [Row: CGFloat] = [:]
+    @State private var scroll = Dictionary(uniqueKeysWithValues: Row.allCases.map { ($0, ScrollPosition(edge: .leading)) })
     @State private var hovered: String?
     private let space = "SauceRows"
 
@@ -176,7 +211,7 @@ struct Arrangement: View {
         .coordinateSpace(name: space)
         .overlay(alignment: .topLeading) {
             if let held {
-                Image(nsImage: held.item.icon).resizable().frame(width: 42, height: 42)
+                tileIcon(held.item, size: 42)
                     .shadow(color: .black.opacity(0.3), radius: 5, y: 3)
                     .position(held.point)
                     .allowsHitTesting(false)
@@ -191,6 +226,13 @@ struct Arrangement: View {
         case .second: return "Hover over the menu bar"
         case .hidden: return "Only shown here"
         }
+    }
+
+    private func edge(_ row: Row) -> Int {
+        guard let point = held?.point, let frame = frames[row], frame.contains(point) else { return 0 }
+        if point.x > frame.maxX - 36 { return 1 }
+        if point.x < frame.minX + 36 { return -1 }
+        return 0
     }
 
     private func lane(_ row: Row, insertion: Int?) -> some View {
@@ -208,7 +250,7 @@ struct Arrangement: View {
                     HStack(spacing: 0) {
                         ForEach(items) { item in tile(item, row: row, items: items) }
                         if items.isEmpty {
-                            Text("Drop apps here").foregroundStyle(.secondary).frame(maxWidth: .infinity)
+                            Text("Drop apps or stats here").foregroundStyle(.secondary).frame(maxWidth: .infinity)
                         }
                     }
                     .padding(.horizontal, 9)
@@ -224,6 +266,20 @@ struct Arrangement: View {
                         }
                     }
                 }
+                .scrollPosition(Binding(get: { scroll[row]! }, set: { scroll[row] = $0 }))
+                .task(id: edge(row)) {
+                    let direction = edge(row)
+                    guard direction != 0 else { return }
+                    let limit = max(0, CGFloat(items.count) * pitch + 18 - proxy.size.width)
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for: .milliseconds(65)) } catch { return }
+                        guard let left = origins[row], let frame = frames[row] else { return }
+                        let offset = frame.minX - left
+                        let next = min(limit, max(0, offset + CGFloat(direction) * 18))
+                        if abs(next - offset) < 0.5 { return }
+                        scroll[row]?.scrollTo(x: next)
+                    }
+                }
             }
         }
         .frame(height: 110)
@@ -236,10 +292,22 @@ struct Arrangement: View {
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(space)) } action: { frames[row] = $0 }
     }
 
+    @ViewBuilder private func tileIcon(_ item: Item, size: CGFloat) -> some View {
+        if let metric = item.metric {
+            Image(systemName: metric.symbol)
+                .font(.system(size: size * 0.46, weight: .semibold)).foregroundStyle(.white)
+                .frame(width: size * 0.84, height: size * 0.84)
+                .background(metric.tint.gradient, in: RoundedRectangle(cornerRadius: size * 0.21))
+                .frame(width: size, height: size)
+        } else {
+            Image(nsImage: item.icon).resizable().frame(width: size, height: size)
+        }
+    }
+
     private func tile(_ item: Item, row: Row, items: [Item]) -> some View {
         VStack(spacing: 3) {
-            Image(nsImage: item.icon).resizable().frame(width: 34, height: 34)
-                .opacity(item.pids.isEmpty ? 0.5 : 1)
+            tileIcon(item, size: 34)
+                .opacity(item.available ? 1 : 0.5)
             Text(item.name).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
         }
         .padding(.horizontal, 3).frame(width: pitch, height: 61)
@@ -247,7 +315,7 @@ struct Arrangement: View {
         .opacity(held?.item.id == item.id ? 0.25 : 1)
         .contentShape(Rectangle())
         .onHover { inside in hovered = inside ? item.id : nil }
-        .help(item.name + (item.pids.isEmpty ? " • Not running" : ""))
+        .help(item.name + (item.available ? "" : " • Not running"))
         .overlay {
             GeometryReader { proxy in
                 let origin = proxy.frame(in: .named(space)).origin
@@ -289,7 +357,7 @@ struct Arrangement: View {
 
 // Keep the mouse sequence in the originating view, even after the pointer
 // crosses the scroll view's bounds. No pasteboard or drag session is needed.
-private struct GrabArea: NSViewRepresentable {
+struct GrabArea: NSViewRepresentable {
     let update: (CGPoint, Bool) -> Void
     let cancel: () -> Void
 

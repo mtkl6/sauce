@@ -108,6 +108,97 @@ static void exercise(NSURL *directory) {
         assert([restart restore]);
         assert(([prefs.switches isEqual:@{a:@YES,b:@YES,c:@NO}]));
         puts("Passed placement changes, relaunch, interrupted session and restore.");
+
+        NSString *battery = @"meter:battery", *power = @"meter:power";
+        NSString *batteryKey = @"status:Sauce::Sauce.Stats.battery";
+        NSString *powerKey = @"status:Sauce::Sauce.Stats.power";
+        NSString *sauce = @"status:Sauce::Sauce";
+        NSMutableDictionary *bar = slots.mutableCopy;
+        bar[sauce] = @76;
+        bar[powerKey] = @225;
+        bar[batteryKey] = @205;
+        prefs.orderDomain = [directory URLByAppendingPathComponent:@"stat-order"];
+        positions = [prefs.orderDomain URLByAppendingPathExtension:@"plist"];
+        assert(([@{@"TrailingItemPreferredPositions":bar} writeToURL:positions error:nil]));
+        assert(![prefs applyStatPositions:@{@"bad-key":@23}]);
+        assert(![prefs applyStatPositions:@{@"cpu":@(-4)}]);
+        NSDictionary *originalVisibility = readPlist(visibility);
+        // Restore turns external apps back on but retains the prior user's
+        // saved rows. Begin this independent layout with a fresh domain.
+        [again removePersistentDomainForName:suite];
+        restart = [[SauceManager alloc] initWithPreferences:prefs defaults:again];
+        restart.meters = @{battery:@205, power:@225};
+        assert([restart refresh]);
+        assert(([restart.layout[@"menu"] isEqual:@[power,battery,a,b]]));
+        assert([restart moveApp:battery to:@"menu" before:@""]);
+        assert(([restart.layout[@"menu"] isEqual:@[power,a,b,battery]]));
+        assert([restart moveApp:power to:@"menu" before:b]);
+        assert(([restart.layout[@"menu"] isEqual:@[a,power,b,battery]]));
+        assert([restart moveApp:power to:@"menu" before:a]);
+        NSDictionary *ordered = readPlist(positions)[@"TrailingItemPreferredPositions"];
+        assert([ordered[powerKey] doubleValue] > [ordered[a1] doubleValue]);
+        assert([ordered[batteryKey] doubleValue] < [ordered[b1] doubleValue]);
+        for (NSString *key in bar) {
+            if (![key isEqual:batteryKey] && ![key isEqual:powerKey]) assert([bar[key] isEqual:ordered[key]]);
+        }
+        assert([restart moveApp:power to:@"second" before:@""]);
+        assert([restart moveApp:battery to:@"hidden" before:@""]);
+        assert([restart restore]);
+        SauceManager *fresh = [[SauceManager alloc] initWithPreferences:prefs defaults:again];
+        fresh.meters = restart.meters;
+        assert([fresh resume]);
+        assert(([fresh.layout[@"second"] isEqual:@[power]]));
+        assert([fresh.layout[@"hidden"] containsObject:battery]);
+        assert([fresh moveApp:power to:@"menu" before:a]);
+        assert([fresh moveApp:battery to:@"menu" before:@""]);
+        assert(([fresh.layout[@"menu"] isEqual:@[power,a,b,battery]]));
+        assert([fresh restore] && [readPlist(visibility) isEqual:originalVisibility]);
+        // C has no saved status key yet, but it can return to the menu and
+        // serve as a drop target. Its placement must survive a relaunch.
+        assert([fresh moveApp:c to:@"menu" before:a]);
+        assert(([fresh.layout[@"menu"] isEqual:@[power,c,a,b,battery]]));
+        assert([fresh moveApp:b to:@"menu" before:c]);
+        assert(([fresh.layout[@"menu"] isEqual:@[power,b,c,a,battery]]));
+        assert([fresh moveApp:c to:@"menu" before:@""]);
+        assert(([fresh.layout[@"menu"] isEqual:@[power,b,a,battery,c]]));
+        SauceManager *reopened = [[SauceManager alloc] initWithPreferences:prefs defaults:again];
+        reopened.meters = fresh.meters;
+        assert([reopened resume]);
+        assert([reopened.layout[@"menu"] isEqual:fresh.layout[@"menu"]]);
+        assert(!prefs.positions[c]);
+        puts("Passed moves without saved positions and restart.");
+
+        // A newly registered helper can initially share another item's
+        // distance. Resolve the saved move and keep the system keys intact.
+        NSString *c1 = @"status:circulation-agent::Item-0";
+        NSMutableDictionary *registered = [readPlist(positions)[@"TrailingItemPreferredPositions"] mutableCopy];
+        registered[c1] = registered[a1];
+        prefs.orderDomain = [directory URLByAppendingPathComponent:@"registered"];
+        positions = [prefs.orderDomain URLByAppendingPathExtension:@"plist"];
+        assert(([@{@"TrailingItemPreferredPositions":registered} writeToURL:positions error:nil]));
+        prefs.owners = @{@"circulation-agent":c};
+        assert([reopened refresh] && [reopened refresh]);
+        assert([reopened.layout[@"menu"] isEqual:fresh.layout[@"menu"]]);
+        assert([prefs.positions[c] doubleValue] < [prefs.statPositions[@"battery"] doubleValue]);
+        assert([reopened moveApp:c to:@"menu" before:b]);
+        assert([prefs.positions[c] doubleValue] > [prefs.positions[b] doubleValue]);
+        NSDictionary *written = readPlist(positions)[@"TrailingItemPreferredPositions"];
+        assert([written[c1] isEqual:prefs.positions[c]]);
+        assert([written[sauce] isEqual:bar[sauce]]);
+        assert([written[@"module:clock"] isEqual:bar[@"module:clock"]]);
+        assert(written.count == registered.count);
+        puts("Passed executable aliases, duplicate distances and deferred placement after registration.");
+
+        NSDictionary *overlap = @{a1:@130, a2:@30, b1:@40, batteryKey:@10};
+        prefs.orderDomain = [directory URLByAppendingPathComponent:@"overlap"];
+        positions = [prefs.orderDomain URLByAppendingPathExtension:@"plist"];
+        assert(([@{@"TrailingItemPreferredPositions":overlap} writeToURL:positions error:nil]));
+        assert(([prefs placeMenu:@[a,battery,b] meters:@{battery:@10} grouped:NO]));
+        NSDictionary *interleaved = readPlist(positions)[@"TrailingItemPreferredPositions"];
+        for (NSString *key in @[a1, a2, b1]) assert([interleaved[key] isEqual:overlap[key]]);
+        assert([interleaved[batteryKey] doubleValue] > 40 && [interleaved[batteryKey] doubleValue] < 130);
+        puts("Passed stat movement across interleaved native items.");
+        puts("Passed meter placement on both ends, between apps, second bar, hidden, restart and app switch isolation.");
     } @finally {
         [settings removePersistentDomainForName:suite];
     }

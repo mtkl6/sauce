@@ -66,7 +66,7 @@ static NSArray *decode(id data, NSMutableDictionary<NSString *, NSNumber *> *ind
 
 // Only move unambiguous status:<bundle>::<name> slots, never system modules.
 // An app with several items keeps its internal ordering.
-static NSDictionary *slotsByApp(NSDictionary *table) {
+static NSDictionary *slotsByApp(NSDictionary *table, NSDictionary *owners) {
     if (![table isKindOfClass:NSDictionary.class]) return nil;
     NSMutableDictionary *slots = [NSMutableDictionary dictionary];
     for (NSString *key in table) {
@@ -75,6 +75,8 @@ static NSDictionary *slotsByApp(NSDictionary *table) {
         if (delimiter.location == NSNotFound || delimiter.location <= 7) continue;
         NSString *owner = [key substringWithRange:NSMakeRange(7, delimiter.location - 7)];
         if ([owner hasPrefix:@"com.apple."] || [owner isEqual:NSBundle.mainBundle.bundleIdentifier]) continue;
+        if ([owner isEqual:@"Sauce"] || [owner isEqual:@"local.sauce.menubar"]) continue;
+        owner = owners[owner] ?: owner;
         NSNumber *number = table[key];
         if (![number isKindOfClass:NSNumber.class] || flag(number) ||
             !isfinite(number.doubleValue) || number.doubleValue < 0) continue;
@@ -83,13 +85,54 @@ static NSDictionary *slotsByApp(NSDictionary *table) {
     }
     for (NSMutableArray *keys in slots.allValues) {
         [keys sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-            return [table[b] compare:table[a]];
+            NSComparisonResult order = [table[b] compare:table[a]];
+            return order == NSOrderedSame ? [a compare:b] : order;
         }];
     }
     return slots;
 }
 
 @implementation SaucePreferences
+
+// MenuBarAgent uses the executable name for a locally signed app. Keep
+// Sauce's launch button and every non-meter key out of these edits.
+static NSString *statKey(NSDictionary *table, NSString *stat) {
+    NSString *suffix = [@"::Sauce.Stats." stringByAppendingString:stat];
+    NSString *bundle = [@"status:local.sauce.menubar" stringByAppendingString:suffix];
+    NSString *local = [@"status:Sauce" stringByAppendingString:suffix];
+    return table[bundle] && !table[local] ? bundle : local;
+}
+
+static NSArray<NSString *> *statNames(void) {
+    return @[@"cpu", @"gpu", @"memory", @"disk", @"network", @"battery", @"power", @"group"];
+}
+
+- (NSDictionary *)statPositions {
+    NSDictionary *table = readValue(self.orderDomain, positionsKey);
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    if (![table isKindOfClass:NSDictionary.class]) return result;
+    for (NSString *name in statNames()) {
+        NSNumber *value = table[statKey(table, name)];
+        if ([value isKindOfClass:NSNumber.class] && !flag(value) &&
+            isfinite(value.doubleValue) && value.doubleValue >= 0) result[name] = value;
+    }
+    return result;
+}
+
+- (BOOL)applyStatPositions:(NSDictionary<NSString *, NSNumber *> *)positions {
+    if (!positions.count) return YES;
+    NSDictionary *table = readValue(self.orderDomain, positionsKey);
+    if (![table isKindOfClass:NSDictionary.class]) return NO;
+    NSMutableDictionary *edited = table.mutableCopy;
+    for (NSString *name in positions) {
+        NSNumber *value = positions[name];
+        if (![statNames() containsObject:name] || ![value isKindOfClass:NSNumber.class] ||
+            flag(value) || !isfinite(value.doubleValue) || value.doubleValue < 0) return NO;
+        edited[statKey(table, name)] = value;
+    }
+    return replaceValue(self.orderDomain, positionsKey, table, edited);
+}
+
 - (NSDictionary *)relatedBundles {
     NSMutableDictionary *indices = [NSMutableDictionary dictionary];
     NSArray *rows = decode(readValue(self.visibilityDomain, visibilityKey), indices);
@@ -142,31 +185,89 @@ static NSDictionary *slotsByApp(NSDictionary *table) {
 
 - (NSDictionary *)positions {
     NSDictionary *table = readValue(self.orderDomain, positionsKey);
-    NSDictionary *slots = slotsByApp(table);
+    NSDictionary *slots = slotsByApp(table, self.owners);
     if (!slots) return nil;
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
     for (NSString *owner in slots) result[owner] = table[[slots[owner] firstObject]];
     return result;
 }
 
-- (BOOL)applyOrder:(NSArray<NSString *> *)bundles {
+// Keep each app's items together. Reuse the existing distances from the
+// right edge, separating ties only when they would make the order ambiguous.
+// Apps without a native slot get a local position, never a guessed plist key.
+- (NSDictionary *)placeMenu:(NSArray<NSString *> *)menu meters:(NSDictionary *)meters grouped:(BOOL)grouped {
     NSDictionary *table = readValue(self.orderDomain, positionsKey);
-    NSDictionary *slots = slotsByApp(table);
-    if (!slots || bundles.count < 2 || [NSSet setWithArray:bundles].count != bundles.count) return NO;
+    NSDictionary *slots = slotsByApp(table, self.owners);
+    if (!slots || [NSSet setWithArray:menu].count != menu.count) return nil;
+    NSMutableDictionary *edited = table.mutableCopy;
+    NSMutableDictionary *positions = [NSMutableDictionary dictionary];
+    // A stat-only move must not regroup the interleaved status items of
+    // other apps. Permute native keys only when their order actually changes.
+    double previous = INFINITY;
+    BOOL reorder = NO;
     NSMutableArray *keys = [NSMutableArray array];
-    for (NSString *owner in bundles) {
-        if (!slots[owner]) return NO;
+    for (NSString *owner in menu) {
+        if (!slots[owner]) continue;
+        double value = [table[[slots[owner] firstObject]] doubleValue];
+        if (value >= previous) reorder = YES;
+        previous = value;
         [keys addObjectsFromArray:slots[owner]];
     }
-    // macOS measures the distance from the right edge. Permuting only
-    // existing positions preserves every app outside this operation.
-    NSArray *values = [[table objectsForKeys:keys notFoundMarker:NSNull.null]
-        sortedArrayUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
-            return [b compare:a];
-        }];
-    if ([NSSet setWithArray:values].count != keys.count) return NO;
-    NSMutableDictionary *updated = [table mutableCopy];
-    for (NSUInteger i = 0; i < keys.count; ++i) updated[keys[i]] = values[i];
-    return replaceValue(self.orderDomain, positionsKey, table, updated);
+    if (reorder || (previous == 0 && !slots[menu.lastObject])) {
+        NSArray *values = [[table objectsForKeys:keys notFoundMarker:NSNull.null] sortedArrayUsingSelector:@selector(compare:)];
+        previous = -1;
+        for (NSUInteger i = 0; i < keys.count; i++) {
+            double value = [values[i] doubleValue];
+            if (value <= previous) value = previous + 1;
+            if (value == 0 && !slots[menu.lastObject]) value = 2;
+            edited[keys[keys.count - i - 1]] = @(value);
+            previous = value;
+        }
+    }
+    for (NSString *owner in menu) {
+        if (slots[owner]) positions[owner] = edited[[slots[owner] firstObject]];
+    }
+    for (NSUInteger i = 0; i < menu.count;) {
+        if (slots[menu[i]]) { i++; continue; }
+        NSUInteger start = i;
+        while (i < menu.count && !slots[menu[i]]) i++;
+        NSUInteger count = i - start;
+        double right = i < menu.count ? [positions[menu[i]] doubleValue] : 0;
+        double left = start ? [edited[[slots[menu[start - 1]] lastObject]] doubleValue] : right + (count + 1) * 64;
+        if (start && left <= right) left = [positions[menu[start - 1]] doubleValue];
+        double gap = (left - right) / (count + 1);
+        for (NSUInteger n = 0; n < count; n++) {
+            NSString *key = menu[start + n];
+            double value = right + (count - n) * gap;
+            if (i == menu.count && n == count - 1) value = fmin(1, gap);
+            positions[key] = @(value);
+            if (!meters[key]) continue;
+            if (![key hasPrefix:@"meter:"]) return nil;
+            NSString *name = [key substringFromIndex:@"meter:".length];
+            if (![statNames() containsObject:name]) return nil;
+            edited[statKey(table, name)] = @(value);
+        }
+    }
+    if (grouped) {
+        NSUInteger first = NSNotFound, last = 0, count = 0;
+        for (NSUInteger i = 0; i < menu.count; i++) {
+            if (!meters[menu[i]]) continue;
+            if (!count) first = i;
+            count++;
+            last = i;
+        }
+        if (count > 1 && last - first + 1 == count) {
+            edited[statKey(table, @"group")] = @(([positions[menu[first]] doubleValue] +
+                                                  [positions[menu[last]] doubleValue]) / 2);
+        }
+    }
+    return replaceValue(self.orderDomain, positionsKey, table, edited) ? positions : nil;
+}
+
+- (BOOL)applyOrder:(NSArray<NSString *> *)bundles {
+    NSDictionary *slots = self.positions;
+    if (bundles.count < 2) return NO;
+    for (NSString *name in bundles) if (!slots[name]) return NO;
+    return [self placeMenu:bundles meters:@{} grouped:NO] != nil;
 }
 @end

@@ -24,7 +24,22 @@ struct Item: Identifiable {
     let name: String
     let icon: NSImage
     let pids: [pid_t]
-    let canOrder: Bool
+    var metric: Metric? { Metric.fromTile(id) }
+    var available: Bool { metric != nil || !pids.isEmpty }
+}
+
+extension Metric {
+    var tileID: String { "meter:" + rawValue }
+    static func fromTile(_ id: String) -> Metric? {
+        guard id.hasPrefix("meter:") else { return nil }
+        return Metric(rawValue: String(id.dropFirst(6)))
+    }
+
+    var tile: Item {
+        Item(id: tileID, name: name,
+             icon: NSImage(systemSymbolName: symbol, accessibilityDescription: name) ?? Mark.image(34),
+             pids: [])
+    }
 }
 
 enum Grant: String, CaseIterable {
@@ -44,20 +59,37 @@ final class Organizer: ObservableObject {
     @Published var ordering = false
     @Published var accessible = AXIsProcessTrusted()
     @Published var accessPage = true
-    @Published var notice: String?
+    @Published var statsPage = false
+    @Published var setup: SetupStep?
+    @Published var notice: String? {
+        didSet { waitingForIcon = false }
+    }
+    private(set) var waitingForIcon = false
     @Published var choosing = false
     @Published private(set) var exposed: String?
     private let prefs: SaucePreferences
     private let manager: SauceManager
+    private let stats: Stats?
     private let defaults: UserDefaults
     private var grants: [Grant: URL] = [:]
     private var rehide: Task<Void, Never>?
     private var generation = 0
 
-    init(prefs: SaucePreferences = SaucePreferences(), defaults: UserDefaults = .standard) {
+    init(prefs: SaucePreferences = SaucePreferences(), defaults: UserDefaults = .standard, stats: Stats? = nil) {
         self.prefs = prefs
+        self.stats = stats
         self.defaults = defaults
         self.manager = SauceManager(preferences: prefs, defaults: defaults)
+        stats?.layoutChanged = { [weak self] in self?.refresh(updateStats: true) }
+    }
+
+    var needsSetup: Bool { !defaults.bool(forKey: "FinishedSetup") }
+
+    func finishSetup() {
+        defaults.set(true, forKey: "FinishedSetup")
+        setup = nil
+        notice = nil
+        accessPage = !connected
     }
 
     func start() {
@@ -135,12 +167,49 @@ final class Organizer: ObservableObject {
         }
     }
 
-    func refresh(resume: Bool = false) {
+    private func registerMeters() {
+        guard let stats else { return }
+        let slots = prefs.statPositions()
+        let assigned = defaults.dictionary(forKey: "SauceLayout")
+        let away = Set((assigned?["second"] as? [String] ?? []) + (assigned?["hidden"] as? [String] ?? []))
+        let grouped = stats.grouped && stats.enabled.filter { !away.contains($0.tileID) }.count > 1
+        manager.groupedMeters = grouped
+        var meters: [String: NSNumber] = [:]
+        for (index, metric) in stats.enabled.enumerated() {
+            let slot = slots[grouped ? "group" : metric.rawValue]?.doubleValue ?? 10_000
+            // Members of a single status item share its macOS position.
+            meters[metric.tileID] = NSNumber(value: slot - Double(index) * 0.001)
+        }
+        manager.meters = meters
+    }
+
+    func refresh(resume: Bool = false, updateStats: Bool = false) {
         accessible = AXIsProcessTrusted()
-        let positions = prefs.positions()
-        ordering = positions != nil
+        let workspace = NSWorkspace.shared
+        let running = Dictionary(grouping: workspace.runningApplications.filter { !$0.isTerminated },
+                                 by: { $0.bundleIdentifier ?? "" })
+        let related = prefs.relatedBundles()
+        let tracked = Set(prefs.switches()?.keys.map { $0 } ?? [])
+        // MenuBarAgent may key a status item by its helper or executable,
+        // while Control Center stores the parent bundle ID. Never guess
+        // when two apps share a name or it is itself a tracked bundle.
+        var candidates: [String: Set<String>] = [:]
+        var processes: [String: [NSRunningApplication]] = [:]
+        for id in tracked {
+            let keys = [id] + (related[id] ?? [])
+            let apps = keys.flatMap { running[$0] ?? [] }
+            processes[id] = apps
+            let aliases = (related[id] ?? []) + apps.compactMap { $0.executableURL?.lastPathComponent }
+            for alias in aliases where !tracked.contains(alias) {
+                candidates[alias, default: []].insert(id)
+            }
+        }
+        prefs.owners = candidates.compactMapValues { $0.count == 1 ? $0.first : nil }
+        ordering = prefs.positions() != nil
+        registerMeters()
         guard prefs.visibilityDomain != nil, (resume ? manager.resume() : manager.refresh()),
               let layout = manager.layout, let flags = prefs.switches() else {
+            stats?.place(second: [], hidden: [], force: updateStats)
             connected = false
             accessPage = true
             rows = [:]
@@ -148,29 +217,28 @@ final class Organizer: ObservableObject {
             return
         }
         connected = true
-        let workspace = NSWorkspace.shared
-        let related = prefs.relatedBundles()
-        let running = workspace.runningApplications
         var next: [Row: [Item]] = [:]
         for row in Row.allCases {
-            for id in layout[row.rawValue] ?? [] where flags[id] != nil {
-                let keys = [id] + (related[id] ?? [])
-                let apps = running.filter { app in
-                    guard let key = app.bundleIdentifier else { return false }
-                    return keys.contains(key) && !app.isTerminated
+            for id in layout[row.rawValue] ?? [] {
+                if let metric = Metric.fromTile(id) {
+                    if manager.meters[id] != nil { next[row, default: []].append(metric.tile) }
+                    continue
                 }
+                guard flags[id] != nil else { continue }
+                let apps = processes[id] ?? []
                 let url = apps.first?.bundleURL ?? workspace.urlForApplication(withBundleIdentifier: id)
                 // Omit removed apps and their historical positions.
                 guard !apps.isEmpty || url != nil else { continue }
                 let name = apps.first?.localizedName ?? url?.deletingPathExtension().lastPathComponent ?? id
                 let icon = apps.first?.icon ?? url.map { workspace.icon(forFile: $0.path) }
                     ?? NSImage(systemSymbolName: "app.dashed", accessibilityDescription: name)!
-                let item = Item(id: id, name: name, icon: icon, pids: apps.map(\.processIdentifier),
-                                canOrder: positions?[id] != nil)
+                let item = Item(id: id, name: name, icon: icon, pids: apps.map(\.processIdentifier))
                 next[row, default: []].append(item)
             }
         }
         rows = next
+        stats?.place(second: Set((next[.second] ?? []).compactMap(\.metric)),
+                     hidden: Set((next[.hidden] ?? []).compactMap(\.metric)), force: updateStats)
     }
 
     func move(_ id: String, to row: Row, before: String = "") {
@@ -182,21 +250,26 @@ final class Organizer: ObservableObject {
             notice = "Choose the menu bar folder to reorder icons, or hold ⌘ and drag in the macOS bar."
             return
         }
-        let existing = rows.values.joined().first { $0.id == id }
-        let target = rows[.menu]?.first { $0.id == before }
-        let canPlace = existing?.canOrder == true && target?.canOrder == true
-        let anchor = row == .hidden || (row == .menu && !onMain && !canPlace) ? "" : before
+        let anchor = row == .hidden || (row == .menu && !ordering) ? "" : before
         if !manager.moveApp(id, to: row.rawValue, before: anchor) {
-            notice = row == .menu
-                ? "No usable position for this move. Hold ⌘ and drag the icon in the macOS menu bar."
-                : "Couldn't save the change. Check folder access and try again."
+            notice = "Couldn’t save the move. Refresh the organizer and check folder access."
+        } else if manager.placedMeters, let menu = manager.layout?["menu"] {
+            stats?.acceptOrder(menu)
         }
-        refresh()
+        if notice == nil, row == .menu, ordering, Metric.fromTile(id) == nil, prefs.positions()?[id] == nil {
+            notice = "Position saved. Sauce will apply it when this app registers a menu bar icon."
+            waitingForIcon = true
+        }
+        refresh(updateStats: manager.placedMeters)
     }
 
     // Only the app the user clicked is shown. Without Accessibility its real
     // status item stays clickable for a short time and then returns here.
-    func openMenu(_ item: Item) {
+    func openMenu(_ item: Item, fallback: @escaping () -> Void) {
+        guard item.metric == nil, item.available, rows[.second]?.contains(where: { $0.id == item.id }) == true else {
+            notice = "This menu is no longer available."
+            return
+        }
         guard conceal() else { return }
         guard prefs.applySwitches([item.id: NSNumber(value: true)]) else {
             notice = "Couldn't reveal \(item.name). Check folder access."
@@ -210,7 +283,7 @@ final class Organizer: ObservableObject {
             guard !Task.isCancelled, self?.generation == token else { return }
             _ = self?.conceal()
         }
-        guard accessible else { return }
+        guard accessible else { fallback(); return }
         Task { [weak self] in
             for wait in [320, 550, 850] {
                 try? await Task.sleep(for: .milliseconds(wait))
@@ -220,6 +293,7 @@ final class Organizer: ObservableObject {
                 }.value
                 if success { return }
             }
+            if self?.generation == token { fallback() }
         }
     }
 
@@ -268,6 +342,9 @@ private enum MenuAction {
         else { return false }
         let root = AXUIElementCreateApplication(agent.processIdentifier)
         var queue = attribute(root, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        if let extras = attribute(root, kAXExtrasMenuBarAttribute), CFGetTypeID(extras) == AXUIElementGetTypeID() {
+            queue.insert(extras as! AXUIElement, at: 0)
+        }
         let deadline = ProcessInfo.processInfo.systemUptime + 0.8
         var index = 0
         while index < queue.count && index < 600 && ProcessInfo.processInfo.systemUptime < deadline {
@@ -288,6 +365,10 @@ private enum MenuAction {
               role == kAXMenuBarItemRole || role == kAXButtonRole || role == kAXGroupRole else { return false }
         AXUIElementSetMessagingTimeout(node, 0.75)
         let result = AXUIElementPerformAction(node, kAXPressAction as CFString)
+        if result == .actionUnsupported {
+            let menu = AXUIElementPerformAction(node, kAXShowMenuAction as CFString)
+            return menu == .success || menu == .cannotComplete
+        }
         // A tracking menu can keep the remote thread busy. A retry would close it.
         return result == .success || result == .cannotComplete
     }

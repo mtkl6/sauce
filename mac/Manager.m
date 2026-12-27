@@ -32,45 +32,100 @@ static NSDictionary *plan(NSDictionary *input) {
     NSArray<NSString *> *_second;
     NSArray<NSString *> *_hidden;
     NSArray<NSString *> *_restore;
+    BOOL _placedMeters;
+    NSDictionary<NSString *, NSNumber *> *_pending;
 }
+@synthesize placedMeters = _placedMeters;
 
 - (instancetype)initWithPreferences:(SaucePreferences *)preferences defaults:(NSUserDefaults *)defaults {
     self = [super init];
     if (self) {
         _prefs = preferences;
         _defaults = defaults;
+        _meters = @{};
         NSDictionary *saved = [_defaults dictionaryForKey:storageKey];
         _second = readIDs(saved[@"second"]);
         _hidden = readIDs(saved[@"hidden"]);
         _restore = readIDs(saved[@"restore"]);
+        NSMutableDictionary *pending = [NSMutableDictionary dictionary];
+        if ([saved[@"pending"] isKindOfClass:NSDictionary.class]) {
+            for (NSString *key in saved[@"pending"]) {
+                id value = saved[@"pending"][key];
+                if ([value isKindOfClass:NSNumber.class] && isfinite([value doubleValue]) && [value doubleValue] >= 0)
+                    pending[key] = value;
+            }
+        }
+        _pending = pending;
     }
     return self;
 }
 
 - (void)save {
-    [_defaults setObject:@{@"second":_second, @"hidden":_hidden, @"restore":_restore} forKey:storageKey];
+    [_defaults setObject:@{@"second":_second, @"hidden":_hidden, @"restore":_restore, @"pending":_pending} forKey:storageKey];
+}
+
+- (NSDictionary *)appSlots:(NSDictionary *)flags positions:(NSDictionary *)positions {
+    if (!positions && !_meters.count) return @{};
+    NSMutableDictionary *slots = positions ? positions.mutableCopy : [NSMutableDictionary dictionary];
+    [slots addEntriesFromDictionary:_pending];
+    // macOS adds items without saved positions on the left. Keep them
+    // visible in the organizer without creating positions on their behalf.
+    double leading = 0;
+    for (NSString *name in flags) leading = fmax(leading, [slots[name] doubleValue]);
+    for (NSString *name in [flags.allKeys sortedArrayUsingSelector:@selector(compare:)].reverseObjectEnumerator) {
+        if (!slots[name] && [flags[name] boolValue]) slots[name] = @(leading += 48);
+    }
+    return slots;
 }
 
 - (NSArray *)inventory:(NSDictionary *)flags positions:(NSDictionary *)positions {
-    NSArray *ids = [flags.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-        if (positions[a] && positions[b]) {
-            NSComparisonResult order = [positions[b] compare:positions[a]];
+    NSMutableDictionary *slots = [[self appSlots:flags positions:positions] mutableCopy];
+    [slots addEntriesFromDictionary:_meters];
+    NSArray *all = [flags.allKeys arrayByAddingObjectsFromArray:_meters.allKeys];
+    NSArray *ids = [all sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        if (slots[a] && slots[b]) {
+            NSComparisonResult order = [slots[b] compare:slots[a]];
             if (order != NSOrderedSame) return order;
-        } else if (positions[a]) return NSOrderedAscending;
-        else if (positions[b]) return NSOrderedDescending;
+        } else if (slots[a]) return NSOrderedAscending;
+        else if (slots[b]) return NSOrderedDescending;
         return [a compare:b];
     }];
     NSMutableArray *apps = [NSMutableArray array];
-    for (NSString *name in ids) [apps addObject:@{@"id":name, @"allowed":flags[name]}];
+    for (NSString *name in ids) [apps addObject:@{@"id":name, @"allowed":flags[name] ?: @YES}];
     return apps;
+}
+
+// Save a deferred placement only for icons whose actual status key is
+// missing. Apply it once when the app registers, then follow macOS again.
+- (BOOL)placeMenu:(NSArray<NSString *> *)menu positions:(NSDictionary *)positions {
+    NSDictionary *updated = [_prefs placeMenu:menu meters:_meters grouped:_groupedMeters];
+    if (!updated) return NO;
+    NSMutableDictionary *pending = [NSMutableDictionary dictionary];
+    NSMutableDictionary *meters = _meters.mutableCopy;
+    for (NSString *name in menu) {
+        if (_meters[name]) {
+            meters[name] = updated[name];
+            _placedMeters = YES;
+        } else if (!positions[name]) pending[name] = updated[name];
+    }
+    _pending = pending;
+    _meters = meters;
+    return YES;
 }
 
 - (BOOL)refresh {
     NSDictionary *flags = _prefs.switches;
     if (!flags) return NO;
-    _layout = plan(@{@"apps":[self inventory:flags positions:_prefs.positions], @"second":_second,
+    NSDictionary *positions = _prefs.positions;
+    _layout = plan(@{@"apps":[self inventory:flags positions:positions], @"second":_second,
                      @"hidden":_hidden, @"item":@"", @"destination":@"", @"before":@""});
-    return _layout != nil;
+    if (!_layout) return NO;
+    for (NSString *name in _pending) {
+        if (!positions[name] || ![_layout[@"menu"] containsObject:name]) continue;
+        if ([self placeMenu:_layout[@"menu"] positions:positions]) [self save];
+        break;
+    }
+    return YES;
 }
 
 // Record which icons were actually on before hiding them. A second launch
@@ -107,30 +162,26 @@ static NSDictionary *plan(NSDictionary *input) {
 }
 
 - (BOOL)moveApp:(NSString *)app to:(NSString *)section before:(NSString *)anchor {
+    _placedMeters = NO;
     NSDictionary *flags = _prefs.switches;
-    if (!app.length || !flags[app]) return NO;
+    BOOL meter = _meters[app] != nil;
+    if (!app.length || !flags || (!flags[app] && !meter)) return NO;
     NSDictionary *positions = _prefs.positions;
     NSDictionary *next = plan(@{@"apps":[self inventory:flags positions:positions],
         @"second":_second, @"hidden":_hidden, @"item":app, @"destination":section, @"before":anchor});
     if (!next) return NO;
 
     BOOL show = [section isEqual:@"menu"];
-    BOOL wasOn = [flags[app] boolValue];
-    // Set an explicit position before switching a returning icon back on.
-    // Without an anchor a newly visible app keeps its macOS position.
-    NSArray *previousOrder = nil;
-    if (show && (wasOn || anchor.length)) {
-        if (!positions[app] || (anchor.length && !positions[anchor])) return NO;
-        NSMutableArray *movable = [NSMutableArray array];
-        for (NSString *name in next[@"menu"]) if (positions[name]) [movable addObject:name];
-        previousOrder = [movable sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-            return [positions[b] compare:positions[a]];
-        }];
-        if (![_prefs applyOrder:movable]) return NO;
-    }
-    if (show != wasOn && ![_prefs applySwitches:@{app:@(show)}]) {
-        if (previousOrder) [_prefs applyOrder:previousOrder];
+    BOOL wasOn = !meter && [flags[app] boolValue];
+    if (!meter && show != wasOn && ![_prefs applySwitches:@{app:@(show)}]) return NO;
+    if (show && positions && ![self placeMenu:next[@"menu"] positions:positions]) {
+        if (!meter && !wasOn) [_prefs applySwitches:@{app:@NO}];
         return NO;
+    }
+    if (!show && _pending[app]) {
+        NSMutableDictionary *pending = _pending.mutableCopy;
+        [pending removeObjectForKey:app];
+        _pending = pending;
     }
 
     NSMutableOrderedSet *restore = [NSMutableOrderedSet orderedSetWithArray:_restore];

@@ -8,6 +8,11 @@ NS_ASSUME_NONNULL_BEGIN
 @interface SauceManager : NSObject
 - (instancetype)initWithPreferences:(SaucePreferences *)preferences defaults:(NSUserDefaults *)defaults;
 @property(nonatomic, readonly, nullable) NSDictionary<NSString *, NSArray<NSString *> *> *layout;
+// Virtual status items participate in the Blood layout, never in the
+// per-app visibility switches managed by Control Center.
+@property(nonatomic, copy) NSDictionary<NSString *, NSNumber *> *meters;
+@property(nonatomic) BOOL groupedMeters;
+@property(nonatomic, readonly) BOOL placedMeters;
 - (BOOL)refresh;
 - (BOOL)resume;
 - (BOOL)restore;

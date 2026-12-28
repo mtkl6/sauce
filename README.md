@@ -8,9 +8,25 @@ Sauce organizes your macOS menu bar and shows live system stats. Click the Sauce
 
 Choose CPU, GPU, memory, disk, network, battery, or power in **Stats**. Turn off grouping to place each reading separately.
 
+## Install with Homebrew
+
+Sauce requires an Apple silicon Mac running macOS 27 or later.
+
+```sh
+brew tap mtkl6/sauce https://github.com/mtkl6/sauce.git
+brew install --cask mtkl6/sauce/sauce
+```
+
+To update Sauce through Homebrew, run both commands.
+
+```sh
+brew update
+brew upgrade --cask --greedy mtkl6/sauce/sauce
+```
+
 ## Run from source
 
-You’ll need an Apple silicon Mac running macOS 27 or later, Xcode 27, and [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
+Building from source also requires Xcode 27 and [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
 
 Run this command from the project directory.
 
@@ -20,7 +36,7 @@ blood run
 
 Sauce builds and opens `build/Sauce.app`. On first launch, follow the prompts to allow visibility and ordering changes. Accessibility is optional and lets Sauce open app menus directly from the second bar.
 
-See [Releasing Sauce](RELEASING.md) for release builds and Homebrew installation.
+See [Releasing Sauce](RELEASING.md) for signing and publishing instructions.
 
 <details>
 <summary>How the Blood repository directory finds projects</summary>

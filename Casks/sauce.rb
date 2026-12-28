@@ -1,6 +1,6 @@
 cask "sauce" do
-  version "0.1.0"
-  sha256 "24ca39956dbb7725ef2d956b5017b9048005593d9370642830f7a1e7caf2db13"
+  version "0.2.0"
+  sha256 "68e18ebc9025e23b1f8b9e412bac9ec4d52bc5e8a4782952c5454b18775f0d9f"
 
   url "https://github.com/mtkl6/sauce/releases/download/v#{version}/Sauce-#{version}-arm64.zip"
   name "Sauce"

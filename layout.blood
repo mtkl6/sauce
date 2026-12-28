@@ -61,7 +61,11 @@ priv fn remove_item(move ids: Vec<str>, item: str) -> Vec<str> {
     move kept
 }
 
-priv fn insert_item(move ids: Vec<str>, move item: str, before: str) -> Vec<str> {
+priv fn insert_item(move ids: Vec<str>, move item: str, before: str) -> Option<Vec<str>> {
+    if before.is_empty() {
+        ids.push(move item)
+        return .Some(move ids)
+    }
     let ordered: Vec<str> = Vec.with_capacity(ids.len() + 1)
     let placed = false
     for id in move ids {
@@ -71,8 +75,8 @@ priv fn insert_item(move ids: Vec<str>, move item: str, before: str) -> Vec<str>
         }
         ordered.push(move id)
     }
-    if !placed && before.is_empty() { ordered.push(move item) }
-    move ordered
+    if !placed { return .None }
+    .Some(move ordered)
 }
 
 // A stale source or target invalidates the entire move. Never hide an
@@ -87,23 +91,15 @@ priv fn resolve(request: Request) -> Option<Layout> {
     let in_hidden = !in_menu && !in_second && layout.hidden.contains(request.item)
     if !in_menu && !in_second && !in_hidden { return .None }
 
-    let valid_target = match request.destination {
-        "menu" => request.before.is_empty() || layout.menu.contains(request.before),
-        "second" => request.before.is_empty() || layout.second.contains(request.before),
-        "hidden" => request.before.is_empty() || layout.hidden.contains(request.before),
-        _ => false,
-    }
-    if !valid_target { return .None }
-
     let Layout { menu, second, hidden } = move layout
     if in_menu { menu = remove_item(move menu, request.item) }
     else if in_second { second = remove_item(move second, request.item) }
     else { hidden = remove_item(move hidden, request.item) }
 
     match request.destination {
-        "menu" => { menu = insert_item(move menu, request.item.clone(), request.before) }
-        "second" => { second = insert_item(move second, request.item.clone(), request.before) }
-        "hidden" => { hidden = insert_item(move hidden, request.item.clone(), request.before) }
+        "menu" => { menu = insert_item(move menu, request.item.clone(), request.before)? }
+        "second" => { second = insert_item(move second, request.item.clone(), request.before)? }
+        "hidden" => { hidden = insert_item(move hidden, request.item.clone(), request.before)? }
         _ => return .None
     }
     .Some(Layout { menu, second, hidden })

@@ -92,11 +92,12 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
     private var displayed: [Metric: String] = [:]
     private var preview: [Metric]?
     private var recent: [Metric: Reading] = [:]
-    private var history: [Metric: [HistoryPoint]] = [:]
+    private(set) var history: [Metric: [HistoryPoint]] = [:]
     private var popover: NSPopover?
     private var current: Metric?
     private var details: Details?
     var isOpen: Bool { current != nil }
+    var willDrag: (() -> Void)?
     var willOpen: (() -> Void)?
     var didClose: (() -> Void)?
     var configure: (() -> Void)?
@@ -239,24 +240,24 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
         shelfVisible = show
         guard !secondary.isEmpty else { return }
         if show {
+            let now = ProcessInfo.processInfo.systemUptime
             var immediate: [Metric: String] = [:]
-            var missing = false
+            var needsRefresh = false
             for metric in secondary {
-                if let reading = recent[metric] {
+                if let reading = recent[metric], let point = history[metric]?.last {
                     immediate[metric] = reading.display(metric)
+                    // A recent top-bar sample says nothing about a hidden shelf.
+                    if now - point.time >= 2 { needsRefresh = true }
                 } else {
-                    missing = true
+                    needsRefresh = true
+                    if metric == .cpu || metric == .network { firstSample = true }
                 }
             }
             if shelfValues != immediate { shelfValues = immediate }
-            let now = ProcessInfo.processInfo.systemUptime
-            if missing || now - lastSampleTime >= 2.0 {
-                nextBackground = 0
-                if missing && (secondary.contains(.cpu) || secondary.contains(.network)) {
-                    firstSample = true
-                }
-                resample()
-            }
+            if needsRefresh { nextBackground = 0 }
+            // Hiding the only visible meters cancels their timer. Keep the
+            // original deadline when a quick reopen can use cached readings.
+            if needsRefresh || active.isEmpty { resample() }
         } else {
             if !shelfValues.isEmpty { shelfValues = [:] }
             if active.isEmpty && !isOpen {
@@ -322,7 +323,7 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
             items[group] = item
         }
         displayed.removeAll()
-        drawButtons()
+        drawButtons(force: true)
         if changed { restart() }
     }
 
@@ -403,7 +404,7 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
         }
     }
 
-    private func apply(_ readings: [Metric: Reading], to metrics: Set<Metric>, time: Double, refreshButtons: Bool) {
+    func apply(_ readings: [Metric: Reading], to metrics: Set<Metric>, time: Double, refreshButtons: Bool) {
         for metric in metrics {
             if shelfVisible && secondary.contains(metric) {
                 let value = readings[metric]?.display(metric) ?? "–"
@@ -435,12 +436,20 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
     private func drawButtons(force: Bool = false) {
         guard preview == nil else { return }
         for (group, item) in items {
-            let changes = group.filter { redraw($0) }
-            guard force || !changes.isEmpty, let button = item.button else { continue }
-            let caption = group.compactMap { captions[$0] }.joined(separator: "   ·   ")
-            button.toolTip = caption
-            button.setAccessibilityLabel(caption)
-            button.image = combinedImage(group)
+            guard let button = item.button else { continue }
+            var imageChanged = force
+            var captionChanged = force
+            for metric in group {
+                let previous = captions[metric]
+                if redraw(metric) { imageChanged = true }
+                if captions[metric] != previous { captionChanged = true }
+            }
+            if captionChanged {
+                let caption = group.compactMap { captions[$0] }.joined(separator: "   ·   ")
+                button.toolTip = caption
+                button.setAccessibilityLabel(caption)
+            }
+            if imageChanged { button.image = combinedImage(group) }
         }
     }
 
@@ -505,7 +514,7 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
         let destination = inside ? target(in: active, bounds: button.bounds, x: point.x)?.0 : nil
         switch drag.state {
         case .began, .changed:
-            if preview == nil { close(); willOpen?() }
+            if preview == nil { close(); willDrag?() }
             var next = active
             if let destination, let end = active.firstIndex(of: destination) {
                 next.removeAll { $0 == source }
@@ -551,10 +560,13 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
         } else {
             key = style.rawValue + title + secondary
         }
-        if displayed[metric] == key { return false }
-        displayed[metric] = key
+        // Distinct readings can have identical rounded graph bars.
+        let unchanged = displayed[metric] == key
+        if unchanged && !graph { return false }
         let caption = metric.name + "  " + (metric == .network ? secondary + "  " + title + " /s" : title)
-        captions[metric] = caption
+        if captions[metric] != caption { captions[metric] = caption }
+        if unchanged { return false }
+        displayed[metric] = key
         let width: CGFloat = graph ? 44 : (metric == .network || metric == .power ? 44 : 32)
         let image = rasterize(size: NSSize(width: width, height: 22)) { rect in
             func line(_ value: String, _ y: CGFloat, _ attrs: [NSAttributedString.Key: Any]) {

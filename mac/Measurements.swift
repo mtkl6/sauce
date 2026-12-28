@@ -146,6 +146,9 @@ actor Measurements {
             lastDetail = detail
         }
         let needsBatteryService = metrics.contains(.battery) || metrics.contains(.power)
+        // Only a handle retained from an earlier sample can need a retry.
+        // Battery and Power share one lookup, including on Macs without a battery.
+        var canRetryBattery = batteryService != 0
         var battery: io_service_t = needsBatteryService ? cachedService(&batteryService, matching: "AppleSmartBattery") : 0
         if let knownOnBattery {
             pluggedIn = !knownOnBattery
@@ -168,20 +171,18 @@ actor Measurements {
             case .memory: result.readings[metric] = memory(full)
             case .disk: result.readings[metric] = disk(now, full)
             case .network: result.readings[metric] = network(now, full)
-            case .battery:
-                if let reading = charge(battery, full) {
-                    result.readings[metric] = reading
-                } else if needsBatteryService {
-                    battery = resetService(&batteryService, matching: "AppleSmartBattery")
-                    result.readings[metric] = charge(battery, full)
+            case .battery, .power:
+                guard battery != 0 else { continue }
+                func reading(_ service: io_service_t) -> Reading? {
+                    metric == .battery ? charge(service, full) : power(service, full)
                 }
-            case .power:
-                if let reading = power(battery, full) {
-                    result.readings[metric] = reading
-                } else if needsBatteryService {
+                var value = reading(battery)
+                if value == nil && canRetryBattery {
+                    canRetryBattery = false
                     battery = resetService(&batteryService, matching: "AppleSmartBattery")
-                    result.readings[metric] = power(battery, full)
+                    if battery != 0 { value = reading(battery) }
                 }
+                result.readings[metric] = value
             }
         }
         if let detail, [.cpu, .memory, .disk].contains(detail) {

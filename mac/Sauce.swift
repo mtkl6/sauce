@@ -257,6 +257,7 @@ final class Sauce: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         refreshScreenCache()
+        stats.willDrag = { [weak self] in self?.dismissShelf() }
         stats.willOpen = { [weak self] in
             guard let self else { return }
             self.dismissShelf()

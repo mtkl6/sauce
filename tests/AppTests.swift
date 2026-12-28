@@ -6,6 +6,79 @@ struct AppTests {
     static func main() async throws {
         try exerciseOrganizer()
         try await exerciseStats()
+        try await exerciseStatsLifecycle()
+    }
+
+    static func exerciseStatsLifecycle() async throws {
+        let suite = "sauce.lifecycle." + UUID().uuidString
+        let settings = UserDefaults(suiteName: suite)!
+        defer { settings.removePersistentDomain(forName: suite) }
+        settings.set(["battery": Widget.chart.rawValue], forKey: "Stats.widgets")
+        let stats = Stats(defaults: settings)
+        defer { stats.stop() }
+        stats.setRefresh(.fast)
+        stats.place(second: [.memory], hidden: [.cpu, .battery])
+        stats.showShelf(true)
+        for _ in 0..<50 {
+            if stats.history[.memory] != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard let first = stats.history[.memory]?.last else { throw CocoaError(.fileReadUnknown) }
+        stats.showShelf(false)
+        stats.showShelf(true)
+        precondition(stats.shelfValues[.memory] != nil)
+        try await Task.sleep(for: .seconds(3))
+        precondition(stats.history[.memory]!.last!.time > first.time, "Shelf timer stopped on reopen")
+        stats.showShelf(false)
+
+        // Keep real samples from interleaving with the graph inputs.
+        stats.pause(true)
+        stats.place(second: [], hidden: [.cpu, .memory])
+        let button = stats.items[[.battery]]!.button!
+        for tick in 1...20 {
+            stats.apply([.battery: Reading(value: 100)], to: [.battery], time: Double(tick), refreshButtons: true)
+        }
+        let image = button.image!
+        stats.apply([.battery: Reading(value: 99)], to: [.battery], time: 21, refreshButtons: true)
+        precondition(button.toolTip == "Battery  99%" && button.accessibilityLabel() == button.toolTip)
+        precondition(image === button.image, "Unchanged graph bars should reuse the same image")
+
+        stats.place(second: [], hidden: [.battery])
+        var drags = 0
+        stats.willDrag = { drags += 1 }
+        stats.willOpen = { preconditionFailure("A drag must not suspend hover for a popover") }
+        try dragGroupedMeters(stats)
+        precondition(drags == 1 && stats.enabled == [.memory, .cpu, .battery])
+        print("Passed second-bar sampling on reopen, graph labels and grouped menu bar drag.")
+    }
+
+    static func dragGroupedMeters(_ stats: Stats) throws {
+        guard let button = stats.items[[.cpu, .memory]]?.button else {
+            throw CocoaError(.validationMissingMandatoryProperty)
+        }
+        // Use the real button and gesture recognizer even when the macOS bar is full.
+        let frame = NSRect(x: -30000, y: -30000, width: 86, height: 22)
+        let window = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                             backing: .buffered, defer: false)
+        window.contentView = button
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        window.layoutIfNeeded()
+        let bounds = button.bounds
+        let events: [NSEvent.EventType] = [.leftMouseDown, .leftMouseDragged, .leftMouseDragged, .leftMouseUp]
+        for (i, type) in events.enumerated() {
+            let point = NSPoint(x: bounds.width * [0.25, 0.4, 0.7, 0.75][i], y: bounds.midY)
+            let event = NSEvent.mouseEvent(with: type, location: button.convert(point, to: nil), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime + Double(i) * 0.03, windowNumber: window.windowNumber,
+                context: nil, eventNumber: i + 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
+            NSApp.postEvent(event, atStart: false)
+        }
+        let end = Date(timeIntervalSinceNow: 0.3)
+        while let event = NSApp.nextEvent(matching: .any, until: end, inMode: .default, dequeue: true) {
+            NSApp.sendEvent(event)
+            if event.type == .leftMouseUp && event.window === window { break }
+        }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
     }
 
     static func exerciseStats() async throws {

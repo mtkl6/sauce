@@ -58,6 +58,18 @@ test "main bar accepts a reorder and an explicitly restored hidden app" {
     assert next.hidden.is_empty()
 }
 
+test "a hidden row move requires an anchor in that row" {
+    let request = example()
+    request.item = "sound"
+    request.destination = "hidden"
+    request.before = "absent"
+    assert resolve(request).is_none()
+    request.before = "cloud"
+    let .Some(next) = resolve(request) else { assert false; return }
+    assert next.hidden == ["sound", "cloud"]
+    assert next.menu == ["clockwork"]
+}
+
 test "stale items, invalid destinations and cross-row anchors cancel the move" {
     let request = example()
     request.item = "unknown"
@@ -68,6 +80,10 @@ test "stale items, invalid destinations and cross-row anchors cancel the move" {
     assert resolve(request).is_none()
     request.before = ""
     request.destination = "elsewhere"
+    assert resolve(request).is_none()
+    request.item = "sound"
+    request.destination = "menu"
+    request.before = "sound"
     assert resolve(request).is_none()
 }
 

@@ -129,13 +129,25 @@ struct AccessView: View {
                 accessRow("arrow.left.arrow.right", "Reorder the menu bar", "Choose the Menu Bar preferences folder.",
                           model.ordering, "Choose folder…") { model.choose(.order) }
                 Divider().padding(.leading, 56)
-                accessRow("cursorarrow.click.2", "Open menus directly", "Allow Accessibility for one-click access.",
+                accessRow("cursorarrow.click.2", "Open menus directly", "Allow Sauce in Device Control and Data Access.",
                           model.accessible, "Allow…") { model.requestAccessibility() }
             }
             .background(.background, in: RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(.primary.opacity(0.08), lineWidth: 1))
-            Text("For each folder, confirm the location that Sauce opens. You can skip the last two steps.")
-                .font(.system(size: 12)).foregroundStyle(.secondary)
+            if !model.accessible && model.connected {
+                HStack(spacing: 12) {
+                    Text("Already enabled? Remove Sauce with − in System Settings, then use + to add this copy again.")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button("Show in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                    }
+                }
+            } else {
+                Text("For each folder, confirm the location that Sauce opens. You can skip the last two steps.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+            }
         }.padding(.horizontal, 24)
     }
 
@@ -194,7 +206,6 @@ struct Arrangement: View {
     @State private var frames: [Row: CGRect] = [:]
     @State private var origins: [Row: CGFloat] = [:]
     @State private var scroll = Dictionary(uniqueKeysWithValues: Row.allCases.map { ($0, ScrollPosition(edge: .leading)) })
-    @State private var hovered: String?
     private let space = "SauceRows"
 
     private func target(_ point: CGPoint) -> DropPosition? {
@@ -311,10 +322,9 @@ struct Arrangement: View {
             Text(item.name).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
         }
         .padding(.horizontal, 3).frame(width: pitch, height: 61)
-        .background(.primary.opacity(hovered == item.id ? 0.07 : 0), in: RoundedRectangle(cornerRadius: 10))
+        .modifier(TileHoverBackground())
         .opacity(held?.item.id == item.id ? 0.25 : 1)
         .contentShape(Rectangle())
-        .onHover { inside in hovered = inside ? item.id : nil }
         .help(item.name + (item.available ? "" : " • Not running"))
         .overlay {
             GeometryReader { proxy in
@@ -352,6 +362,16 @@ struct Arrangement: View {
                 }
             }
         }
+    }
+}
+
+private struct TileHoverBackground: ViewModifier {
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(.primary.opacity(hovered ? 0.07 : 0), in: RoundedRectangle(cornerRadius: 10))
+            .onHover { hovered = $0 }
     }
 }
 

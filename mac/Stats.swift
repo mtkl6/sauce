@@ -1,4 +1,5 @@
 import AppKit
+import IOKit.ps
 import SwiftUI
 
 enum Widget: String, CaseIterable {
@@ -45,13 +46,36 @@ final class Details: ObservableObject {
 
 @MainActor
 final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
+    private static let labelAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 8, weight: .medium),
+        .foregroundColor: NSColor.black
+    ]
+    private static let valueAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold),
+        .foregroundColor: NSColor.black
+    ]
+    private static let netAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium),
+        .foregroundColor: NSColor.black
+    ]
+    private static let chartLabelAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 8, weight: .bold),
+        .foregroundColor: NSColor.black
+    ]
+
     private let defaults: UserDefaults
     private var reader = Measurements()
     private var timer: Timer?
     private var generation = 0
     private var sleeping = false
     private var nextBackground = 0.0
+    private var lastSampleTime = 0.0
     private var firstSample = true
+    private var onBattery = false
+    private var powerSourceRunLoop: CFRunLoopSource?
+    private var lowPowerObserver: NSObjectProtocol?
+    private var screenObserver: NSObjectProtocol?
+    private var backingScale: CGFloat = 2.0
 
     private(set) var items: [[Metric]: NSStatusItem] = [:]
     private var active: [Metric] = []
@@ -68,17 +92,27 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
     private var displayed: [Metric: String] = [:]
     private var preview: [Metric]?
     private var recent: [Metric: Reading] = [:]
-    private var history: [Metric: [HistoryPoint]] = [:]
+    private(set) var history: [Metric: [HistoryPoint]] = [:]
     private var popover: NSPopover?
     private var current: Metric?
     private var details: Details?
     var isOpen: Bool { current != nil }
+    var willDrag: (() -> Void)?
     var willOpen: (() -> Void)?
+    var didClose: (() -> Void)?
     var configure: (() -> Void)?
     @Published private(set) var widgets: [Metric: Widget] = [:]
     @Published private(set) var refresh: Refresh = .automatic
     @Published private(set) var grouped = true
     @Published private(set) var order: [Metric] = []
+
+    private static func currentOnBattery() -> Bool {
+        guard let source = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let kind = IOPSGetProvidingPowerSourceType(source)?.takeUnretainedValue() as String? else {
+            return false
+        }
+        return kind != kIOPSACPowerValue
+    }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -93,6 +127,66 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
         }
         refresh = defaults.string(forKey: "Stats.refresh").flatMap(Refresh.init) ?? .automatic
         grouped = defaults.object(forKey: "Stats.grouped") as? Bool ?? true
+        onBattery = Self.currentOnBattery()
+        backingScale = max(2.0, NSScreen.screens.map(\.backingScaleFactor).max() ?? 2.0)
+        observeEnvironment()
+    }
+
+    deinit {
+        if let source = powerSourceRunLoop {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        if let lowPowerObserver { NotificationCenter.default.removeObserver(lowPowerObserver) }
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+    }
+
+    private func observeEnvironment() {
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        if let source = IOPSNotificationCreateRunLoopSource({ ctx in
+            guard let ctx else { return }
+            let instance = Unmanaged<Stats>.fromOpaque(ctx).takeUnretainedValue()
+            MainActor.assumeIsolated { instance.powerEnvironmentChanged() }
+        }, context)?.takeRetainedValue() {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+            powerSourceRunLoop = source
+        }
+        lowPowerObserver = NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.powerEnvironmentChanged() }
+        }
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let scale = max(2.0, NSScreen.screens.map(\.backingScaleFactor).max() ?? 2.0)
+                guard scale != self.backingScale else { return }
+                self.backingScale = scale
+                self.displayed.removeAll()
+                self.drawButtons(force: true)
+            }
+        }
+    }
+
+    private func powerEnvironmentChanged() {
+        onBattery = Self.currentOnBattery()
+        guard !sleeping, !sampled.isEmpty, refresh == .automatic else { return }
+        rescheduleForCurrentInterval()
+    }
+
+    private func rescheduleForCurrentInterval() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let interval = refresh.interval(battery: onBattery, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
+        let target = lastSampleTime > 0 ? lastSampleTime + interval : now
+        nextBackground = target
+        if isOpen { return }
+        let remaining = target - now
+        if remaining <= 0.1 {
+            resample()
+        } else {
+            schedule(after: remaining)
+        }
     }
 
     func setWidget(_ style: Widget, for metric: Metric) {
@@ -103,9 +197,11 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
     }
 
     func setRefresh(_ mode: Refresh) {
+        guard refresh != mode else { return }
         refresh = mode
         defaults.set(mode.rawValue, forKey: "Stats.refresh")
-        restart()
+        guard !sleeping, !sampled.isEmpty else { return }
+        rescheduleForCurrentInterval()
     }
 
     func setGrouped(_ value: Bool) {
@@ -144,12 +240,32 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
         shelfVisible = show
         guard !secondary.isEmpty else { return }
         if show {
-            nextBackground = 0
-            firstSample = true
+            let now = ProcessInfo.processInfo.systemUptime
+            var immediate: [Metric: String] = [:]
+            var needsRefresh = false
+            for metric in secondary {
+                if let reading = recent[metric], let point = history[metric]?.last {
+                    immediate[metric] = reading.display(metric)
+                    // A recent top-bar sample says nothing about a hidden shelf.
+                    if now - point.time >= 2 { needsRefresh = true }
+                } else {
+                    needsRefresh = true
+                    if metric == .cpu || metric == .network { firstSample = true }
+                }
+            }
+            if shelfValues != immediate { shelfValues = immediate }
+            if needsRefresh { nextBackground = 0 }
+            // Hiding the only visible meters cancels their timer. Keep the
+            // original deadline when a quick reopen can use cached readings.
+            if needsRefresh || active.isEmpty { resample() }
         } else {
-            shelfValues = [:]
+            if !shelfValues.isEmpty { shelfValues = [:] }
+            if active.isEmpty && !isOpen {
+                timer?.invalidate()
+                timer = nil
+                generation += 1
+            }
         }
-        resample()
     }
 
     func move(_ source: Metric, to destination: Metric) {
@@ -207,7 +323,7 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
             items[group] = item
         }
         displayed.removeAll()
-        drawButtons()
+        drawButtons(force: true)
         if changed { restart() }
     }
 
@@ -219,6 +335,18 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
 
     func stop() {
         pause(true)
+        if let source = powerSourceRunLoop {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            powerSourceRunLoop = nil
+        }
+        if let lowPowerObserver {
+            NotificationCenter.default.removeObserver(lowPowerObserver)
+            self.lowPowerObserver = nil
+        }
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
         for item in items.values { NSStatusBar.system.removeStatusItem(item) }
         items.removeAll()
         active = []
@@ -228,18 +356,21 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
     // timer after the last widget disappears or the display goes to sleep.
     private func restart() {
         timer?.invalidate()
+        timer = nil
         generation += 1
         guard !sleeping, !sampled.isEmpty else { return }
         reader = Measurements()
         firstSample = true
         nextBackground = 0
+        lastSampleTime = 0
         sample()
     }
 
     private func schedule(after delay: Double) {
         timer?.invalidate()
         let timer = Timer(fireAt: Date(timeIntervalSinceNow: delay), interval: 0, target: self, selector: #selector(sample), userInfo: nil, repeats: false)
-        timer.tolerance = delay * (isOpen ? 0.08 : 0.18)
+        let ratio = isOpen ? 0.08 : ((onBattery || ProcessInfo.processInfo.isLowPowerModeEnabled) ? 0.30 : 0.25)
+        timer.tolerance = delay * ratio
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
@@ -256,20 +387,24 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
         }
         let metrics = requested
         let stamp = generation
+        let batteryFlag = onBattery
         Task(priority: .utility) { [weak self, reader, current] in
-            let sample = await reader.read(metrics, detail: current)
+            let sample = await reader.read(metrics, detail: current, knownOnBattery: batteryFlag)
             guard let self, stamp == self.generation else { return }
             self.apply(sample.readings, to: metrics, time: start, refreshButtons: fullTick)
             let interval = self.refresh.interval(battery: sample.onBattery, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
             let warmup = self.firstSample && (metrics.contains(.cpu) || metrics.contains(.network))
-            if fullTick { self.nextBackground = start + (warmup ? 1 : interval) }
+            if fullTick {
+                self.lastSampleTime = start
+                self.nextBackground = start + (warmup ? 1 : interval)
+            }
             self.firstSample = false
             let detailDelay: TimeInterval = ProcessInfo.processInfo.isLowPowerModeEnabled ? 3 : (sample.onBattery ? 2 : 1)
             self.schedule(after: self.isOpen ? detailDelay : (warmup ? 1 : interval))
         }
     }
 
-    private func apply(_ readings: [Metric: Reading], to metrics: Set<Metric>, time: Double, refreshButtons: Bool) {
+    func apply(_ readings: [Metric: Reading], to metrics: Set<Metric>, time: Double, refreshButtons: Bool) {
         for metric in metrics {
             if shelfVisible && secondary.contains(metric) {
                 let value = readings[metric]?.display(metric) ?? "–"
@@ -301,30 +436,70 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
     private func drawButtons(force: Bool = false) {
         guard preview == nil else { return }
         for (group, item) in items {
-            let changes = group.filter { redraw($0) }
-            guard force || !changes.isEmpty, let button = item.button else { continue }
-            let caption = group.compactMap { captions[$0] }.joined(separator: "   ·   ")
-            button.toolTip = caption
-            button.setAccessibilityLabel(caption)
-            button.image = combinedImage(group)
+            guard let button = item.button else { continue }
+            var imageChanged = force
+            var captionChanged = force
+            for metric in group {
+                let previous = captions[metric]
+                if redraw(metric) { imageChanged = true }
+                if captions[metric] != previous { captionChanged = true }
+            }
+            if captionChanged {
+                let caption = group.compactMap { captions[$0] }.joined(separator: "   ·   ")
+                button.toolTip = caption
+                button.setAccessibilityLabel(caption)
+            }
+            if imageChanged { button.image = combinedImage(group) }
         }
+    }
+
+    private func rasterize(size: NSSize, draw: (NSRect) -> Void) -> NSImage {
+        let scale = backingScale
+        let pixelsW = max(1, Int((size.width * scale).rounded()))
+        let pixelsH = max(1, Int((size.height * scale).rounded()))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelsW,
+            pixelsHigh: pixelsH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            let fallback = NSImage(size: size)
+            fallback.isTemplate = true
+            return fallback
+        }
+        rep.size = size
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = ctx
+            ctx.shouldAntialias = true
+            draw(NSRect(origin: .zero, size: size))
+            ctx.flushGraphics()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        let image = NSImage(size: size)
+        image.addRepresentation(rep)
+        image.isTemplate = true
+        return image
     }
 
     private func combinedImage(_ group: [Metric], held: Metric? = nil) -> NSImage? {
         let parts = group.compactMap { images[$0] }
         guard parts.count > 1 else { return parts.first }
         let width = parts.reduce(CGFloat(-6)) { $0 + $1.size.width + 6 }
-        let combined = NSImage(size: NSSize(width: width, height: 22), flipped: false) { _ in
+        return rasterize(size: NSSize(width: width, height: 22)) { _ in
             var x: CGFloat = 0
             for (metric, image) in zip(group, parts) {
                 let opacity: CGFloat = held == nil || held == metric ? 1 : 0.45
                 image.draw(at: NSPoint(x: x, y: 0), from: .zero, operation: .sourceOver, fraction: opacity)
                 x += image.size.width + 6
             }
-            return true
         }
-        combined.isTemplate = true
-        return combined
     }
 
     @objc private func dragged(_ drag: MeterDrag) {
@@ -339,7 +514,7 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
         let destination = inside ? target(in: active, bounds: button.bounds, x: point.x)?.0 : nil
         switch drag.state {
         case .began, .changed:
-            if preview == nil { close(); willOpen?() }
+            if preview == nil { close(); willDrag?() }
             var next = active
             if let destination, let end = active.firstIndex(of: destination) {
                 next.removeAll { $0 == source }
@@ -367,43 +542,53 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
             secondary = "↑ " + Reading.bytes(up, base: 1000, compact: true)
         }
         if reading?.charging == true { secondary = "ϟ" }
-        let key = style.rawValue + title + secondary
-        if style != .chart && displayed[metric] == key { return false }
-        displayed[metric] = key
-        let caption = metric.name + "  " + (metric == .network ? secondary + "  " + title + " /s" : title)
-        captions[metric] = caption
         let points = history[metric] ?? []
         let graph = style == .chart && reading != nil
+        var barHeights: [Int] = []
+        let key: String
+        if graph {
+            let values = points.suffix(20)
+            let scale = metric == .power || metric == .network ? max(1, values.map(\.value).max() ?? 1) : 100
+            barHeights.reserveCapacity(values.count)
+            var sig = "c:"
+            for point in values.reversed() {
+                let h = Int(max(1, min(18, 18 * point.value / scale)).rounded())
+                barHeights.append(h)
+                sig.append(Character(UnicodeScalar(48 + h)!))
+            }
+            key = sig
+        } else {
+            key = style.rawValue + title + secondary
+        }
+        // Distinct readings can have identical rounded graph bars.
+        let unchanged = displayed[metric] == key
+        if unchanged && !graph { return false }
+        let caption = metric.name + "  " + (metric == .network ? secondary + "  " + title + " /s" : title)
+        if captions[metric] != caption { captions[metric] = caption }
+        if unchanged { return false }
+        displayed[metric] = key
         let width: CGFloat = graph ? 44 : (metric == .network || metric == .power ? 44 : 32)
-        let image = NSImage(size: NSSize(width: width, height: 22), flipped: false) { rect in
-            func line(_ value: String, _ y: CGFloat, _ font: NSFont) {
-                let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
-                let text = NSAttributedString(string: value, attributes: attributes)
+        let image = rasterize(size: NSSize(width: width, height: 22)) { rect in
+            func line(_ value: String, _ y: CGFloat, _ attrs: [NSAttributedString.Key: Any]) {
+                let text = NSAttributedString(string: value, attributes: attrs)
                 text.draw(at: NSPoint(x: ((rect.width - text.size().width) / 2).rounded(), y: y))
             }
             if graph {
-                let values = points.suffix(20)
-                let scale = metric == .power || metric == .network ? max(1, values.map(\.value).max() ?? 1) : 100
-                for (i, point) in values.reversed().enumerated() {
-                    let height = max(1, min(18, 18 * point.value / scale))
-                    NSColor.black.setFill()
-                    NSRect(x: 42 - CGFloat(i * 2), y: 2, width: 1.5, height: height).fill()
+                NSColor.black.setFill()
+                for (i, h) in barHeights.enumerated() {
+                    NSRect(x: 42 - CGFloat(i * 2), y: 2, width: 1.5, height: CGFloat(h)).fill()
                 }
-                let font = NSFont.systemFont(ofSize: 8, weight: .bold)
-                let text = NSAttributedString(string: metric.label, attributes: [.font: font, .foregroundColor: NSColor.black])
+                let text = NSAttributedString(string: metric.label, attributes: Self.chartLabelAttrs)
                 NSRect(x: 0, y: 11, width: text.size().width + 2, height: 11).fill(using: .clear)
                 text.draw(at: NSPoint(x: 0, y: 11))
             } else if metric == .network && !secondary.isEmpty {
-                let font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-                line(secondary, 10, font)
-                line(title, -1, font)
+                line(secondary, 10, Self.netAttrs)
+                line(title, -1, Self.netAttrs)
             } else {
-                line(metric.label + secondary, 12, .systemFont(ofSize: 8, weight: .medium))
-                line(title, -1, .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold))
+                line(metric.label + secondary, 12, Self.labelAttrs)
+                line(title, -1, Self.valueAttrs)
             }
-            return true
         }
-        image.isTemplate = true
         images[metric] = image
         return true
     }
@@ -471,6 +656,7 @@ final class Stats: NSObject, ObservableObject, NSPopoverDelegate {
         current = nil
         popover = nil
         details = nil
+        didClose?()
         resample()
     }
 

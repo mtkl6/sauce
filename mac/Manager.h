@@ -14,7 +14,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) BOOL groupedMeters;
 @property(nonatomic, readonly) BOOL placedMeters;
 - (BOOL)refresh;
+- (BOOL)refreshWithSwitches:(NSDictionary<NSString *, NSNumber *> *)flags
+                  positions:(nullable NSDictionary<NSString *, NSNumber *> *)positions;
 - (BOOL)resume;
+- (BOOL)resumeWithSwitches:(NSDictionary<NSString *, NSNumber *> *)flags
+                 positions:(nullable NSDictionary<NSString *, NSNumber *> *)positions;
 - (BOOL)restore;
 - (BOOL)moveApp:(NSString *)app to:(NSString *)section before:(NSString *)anchor;
 @end

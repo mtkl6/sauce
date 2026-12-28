@@ -28,60 +28,78 @@ priv struct Request {
 // Keep saved positions for apps that are temporarily absent. An unknown
 // app follows its macOS switch until the user assigns it to a section.
 priv fn arrange(request: Request) -> Layout {
-    let result = Layout {}
+    let menu: Vec<str> = Vec.with_capacity(request.apps.len())
+    let second: Vec<str> = Vec.with_capacity(request.second.len())
+    let hidden: Vec<str> = Vec.with_capacity(request.hidden.len())
     let seen: Set<str> = Set.new()
     for id in request.hidden {
-        if seen.insert(id.clone()) { result.hidden.push(id.clone()) }
+        if !seen.contains(id) {
+            seen.insert(id.clone())
+            hidden.push(id.clone())
+        }
     }
     for id in request.second {
-        if seen.insert(id.clone()) { result.second.push(id.clone()) }
+        if !seen.contains(id) {
+            seen.insert(id.clone())
+            second.push(id.clone())
+        }
     }
     for app in request.apps {
-        if !seen.insert(app.id.clone()) { continue }
-        if app.allowed { result.menu.push(app.id.clone()) }
-        else { result.hidden.push(app.id.clone()) }
+        if seen.contains(app.id) { continue }
+        seen.insert(app.id.clone())
+        if app.allowed { menu.push(app.id.clone()) }
+        else { hidden.push(app.id.clone()) }
     }
-    result
+    Layout { menu, second, hidden }
 }
 
-priv fn insert(ids: Vec<str>, item: str, before: str) -> Vec<str> {
-    let ordered: Vec<str> = []
-    for id in ids {
-        if id == before { ordered.push(item.clone()) }
-        ordered.push(id.clone())
+priv fn remove_item(move ids: Vec<str>, item: str) -> Vec<str> {
+    let kept: Vec<str> = Vec.with_capacity(ids.len())
+    for id in move ids {
+        if id != item { kept.push(move id) }
     }
-    if before.is_empty() { ordered.push(item.clone()) }
-    move ordered
+    move kept
 }
 
-priv fn excluding(ids: Vec<str>, item: str) -> Vec<str> {
-    [id.clone() for id in ids if id != item]
+priv fn insert_item(move ids: Vec<str>, move item: str, before: str) -> Option<Vec<str>> {
+    if before.is_empty() {
+        ids.push(move item)
+        return .Some(move ids)
+    }
+    let ordered: Vec<str> = Vec.with_capacity(ids.len() + 1)
+    let placed = false
+    for id in move ids {
+        if !placed && id == before {
+            ordered.push(item.clone())
+            placed = true
+        }
+        ordered.push(move id)
+    }
+    if !placed { return .None }
+    .Some(move ordered)
 }
 
 // A stale source or target invalidates the entire move. Never hide an
 // unrelated item if an app quits while the user is rearranging the bar.
 priv fn resolve(request: Request) -> Option<Layout> {
     let layout = arrange(request)
-    let item = request.item.clone()
-    if item.is_empty() { return .Some(move layout) }
-    if !layout.menu.contains(item) && !layout.second.contains(item) && !layout.hidden.contains(item) {
-        return .None
-    }
+    if request.item.is_empty() { return .Some(move layout) }
+    if request.before == request.item { return .None }
 
-    let menu = excluding(layout.menu, item)
-    let second = excluding(layout.second, item)
-    let hidden = excluding(layout.hidden, item)
-    let before = request.before.clone()
+    let in_menu = layout.menu.contains(request.item)
+    let in_second = !in_menu && layout.second.contains(request.item)
+    let in_hidden = !in_menu && !in_second && layout.hidden.contains(request.item)
+    if !in_menu && !in_second && !in_hidden { return .None }
+
+    let Layout { menu, second, hidden } = move layout
+    if in_menu { menu = remove_item(move menu, request.item) }
+    else if in_second { second = remove_item(move second, request.item) }
+    else { hidden = remove_item(move hidden, request.item) }
+
     match request.destination {
-        "menu" if before.is_empty() || menu.contains(before) => {
-            menu = insert(menu, item, before)
-        }
-        "second" if before.is_empty() || second.contains(before) => {
-            second = insert(second, item, before)
-        }
-        "hidden" if before.is_empty() || hidden.contains(before) => {
-            hidden = insert(hidden, item, before)
-        }
+        "menu" => { menu = insert_item(move menu, request.item.clone(), request.before)? }
+        "second" => { second = insert_item(move second, request.item.clone(), request.before)? }
+        "hidden" => { hidden = insert_item(move hidden, request.item.clone(), request.before)? }
         _ => return .None
     }
     .Some(Layout { menu, second, hidden })
@@ -95,10 +113,11 @@ pub fn plan(bytes: [u8], mut output: [u8]) -> u64 {
     let request = std.json.decode<Request>(input) ?? return 0
     let .Some(layout) = resolve(request) else { return 0 }
     let encoded = std.json.encode(layout)
-    if encoded.len() <= output.len() {
-        for i in 0..encoded.len() { output[i] = encoded.byte(i) }
+    let raw: [u8] = encoded
+    if raw.len() <= output.len() {
+        for i in 0..raw.len() { output[i] = raw[i] }
     }
-    encoded.len()
+    raw.len()
 }
 
 @repr(C) @derive(Copy)

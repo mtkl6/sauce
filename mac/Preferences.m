@@ -27,8 +27,10 @@ static BOOL replaceValue(NSURL *url, NSString *key, id original, id revised) {
     NSString *domain = url.path;
     CFPreferencesSetValue((__bridge CFStringRef)key, (__bridge CFPropertyListRef)revised,
                           (__bridge CFStringRef)domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    return CFPreferencesSynchronize((__bridge CFStringRef)domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-        && [readValue(url, key) isEqual:revised];
+    if (!CFPreferencesSynchronize((__bridge CFStringRef)domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)) return NO;
+    id verified = CFBridgingRelease(CFPreferencesCopyValue((__bridge CFStringRef)key, (__bridge CFStringRef)domain,
+                                                           kCFPreferencesCurrentUser, kCFPreferencesAnyHost));
+    return [verified isEqual:revised];
 }
 
 // Control Center stores alternating identities and records in a binary plist.
@@ -92,6 +94,18 @@ static NSDictionary *slotsByApp(NSDictionary *table, NSDictionary *owners) {
     return slots;
 }
 
+@implementation SauceVisibilitySnapshot
+- (instancetype)initWithSwitches:(NSDictionary<NSString *, NSNumber *> *)switches
+                  relatedBundles:(NSDictionary<NSString *, NSArray<NSString *> *> *)relatedBundles {
+    self = [super init];
+    if (self) {
+        _switches = [switches copy];
+        _relatedBundles = [relatedBundles copy];
+    }
+    return self;
+}
+@end
+
 @implementation SaucePreferences
 
 // MenuBarAgent uses the executable name for a locally signed app. Keep
@@ -107,8 +121,12 @@ static NSArray<NSString *> *statNames(void) {
     return @[@"cpu", @"gpu", @"memory", @"disk", @"network", @"battery", @"power", @"group"];
 }
 
-- (NSDictionary *)statPositions {
-    NSDictionary *table = readValue(self.orderDomain, positionsKey);
+- (nullable NSDictionary *)orderTable {
+    id table = readValue(self.orderDomain, positionsKey);
+    return [table isKindOfClass:NSDictionary.class] ? table : nil;
+}
+
+- (NSDictionary *)statPositionsFromOrderTable:(nullable NSDictionary *)table {
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
     if (![table isKindOfClass:NSDictionary.class]) return result;
     for (NSString *name in statNames()) {
@@ -117,6 +135,10 @@ static NSArray<NSString *> *statNames(void) {
             isfinite(value.doubleValue) && value.doubleValue >= 0) result[name] = value;
     }
     return result;
+}
+
+- (NSDictionary *)statPositions {
+    return [self statPositionsFromOrderTable:[self orderTable]];
 }
 
 - (BOOL)applyStatPositions:(NSDictionary<NSString *, NSNumber *> *)positions {
@@ -133,12 +155,16 @@ static NSArray<NSString *> *statNames(void) {
     return replaceValue(self.orderDomain, positionsKey, table, edited);
 }
 
-- (NSDictionary *)relatedBundles {
+- (nullable SauceVisibilitySnapshot *)visibilitySnapshot {
     NSMutableDictionary *indices = [NSMutableDictionary dictionary];
     NSArray *rows = decode(readValue(self.visibilityDomain, visibilityKey), indices);
+    if (!rows) return nil;
+    NSMutableDictionary *switches = [NSMutableDictionary dictionaryWithCapacity:indices.count];
     NSMutableDictionary *owners = [NSMutableDictionary dictionary];
     for (NSString *name in indices) {
-        id locations = rows[[indices[name] unsignedIntegerValue]][@"menuItemLocations"];
+        NSDictionary *record = rows[[indices[name] unsignedIntegerValue]];
+        switches[name] = record[@"isAllowed"];
+        id locations = record[@"menuItemLocations"];
         if (![locations isKindOfClass:NSArray.class]) continue;
         NSMutableOrderedSet *bundles = [NSMutableOrderedSet orderedSet];
         for (id key in locations) {
@@ -147,18 +173,15 @@ static NSArray<NSString *> *statNames(void) {
         }
         if (bundles.count) owners[name] = bundles.array;
     }
-    return owners;
+    return [[SauceVisibilitySnapshot alloc] initWithSwitches:switches relatedBundles:owners];
+}
+
+- (NSDictionary *)relatedBundles {
+    return [self visibilitySnapshot].relatedBundles ?: @{};
 }
 
 - (NSDictionary *)switches {
-    NSMutableDictionary *indices = [NSMutableDictionary dictionary];
-    NSArray *rows = decode(readValue(self.visibilityDomain, visibilityKey), indices);
-    if (!rows) return nil;
-    NSMutableDictionary *result = [NSMutableDictionary dictionary];
-    for (NSString *name in indices) {
-        result[name] = rows[[indices[name] unsignedIntegerValue]][@"isAllowed"];
-    }
-    return result;
+    return [self visibilitySnapshot].switches;
 }
 
 - (BOOL)applySwitches:(NSDictionary<NSString *, NSNumber *> *)edits {
@@ -183,13 +206,16 @@ static NSArray<NSString *> *statNames(void) {
     return replaceValue(self.visibilityDomain, visibilityKey, data, result);
 }
 
-- (NSDictionary *)positions {
-    NSDictionary *table = readValue(self.orderDomain, positionsKey);
+- (nullable NSDictionary *)positionsFromOrderTable:(nullable NSDictionary *)table {
     NSDictionary *slots = slotsByApp(table, self.owners);
     if (!slots) return nil;
-    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    NSMutableDictionary *result = [NSMutableDictionary dictionaryWithCapacity:slots.count];
     for (NSString *owner in slots) result[owner] = table[[slots[owner] firstObject]];
     return result;
+}
+
+- (NSDictionary *)positions {
+    return [self positionsFromOrderTable:[self orderTable]];
 }
 
 // Keep each app's items together. Reuse the existing distances from the
